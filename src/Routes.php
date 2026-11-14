@@ -112,7 +112,7 @@ final class Routes
         'permissions.checkAny' => ['POST', '/api/v1/authz/check-any'],
         'permissions.checkBulk' => ['POST', '/api/v1/authz/check-bulk'],
         'permissions.list' => ['GET', '/api/v1/authz/permissions'],
-        'web.checkEmail' => ['POST', '/orgs/{orgId}/check-email'],
+        'web.checkEmail' => ['POST', '/orgs/{orgId}/api/v1/oauth/check-email'],
         'web.magicLink' => ['POST', '/orgs/{orgId}/api/v1/oauth/magic-link'],
         'zanzibar.check' => ['POST', '/api/v1/authz/zanzibar/check'],
         'zanzibar.expand' => ['POST', '/api/v1/authz/zanzibar/expand'],

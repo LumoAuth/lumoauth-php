@@ -23,7 +23,7 @@ use Psr\Http\Message\StreamFactoryInterface;
  * The general-purpose LumoAuth client with resource namespaces — the same
  * shape as `LumoAuth` in Python, `createClient` in JS and `lumoauth.New` in Go.
  *
- *     $lumo = new LumoAuth(apiKey: 'lk_…', orgId: 'acme-corp');
+ *     $lumo = new LumoAuth(apiKey: 'lmk_…', orgId: 'acme-corp');
  *     if ($lumo->permissions->check('document.edit')) { … }
  *     $decision = $lumo->abac->check('document', 'read', 'doc-123');
  *
