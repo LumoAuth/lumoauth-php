@@ -293,10 +293,10 @@ final class ResourcesTest extends TestCase
     public function testAgentsRegisterAndCapabilities(): void
     {
         $lumo = $this->client();
-        $this->fake->queue(201, ['id' => 'a1'])->queue(200, ['capabilities' => ['read:docs', 7], 'budget_policy' => ['max' => 1]]);
-        $lumo->agents->register('Bot', 'cid', capabilities: ['read:docs']);
-        self::assertSame(['client_id' => 'cid', 'name' => 'Bot', 'capabilities' => ['read:docs']], $this->fake->lastJson());
-        self::assertSame(['read:docs'], $lumo->agents->capabilities());
+        $this->fake->queue(201, ['id' => 'a1'])->queue(200, ['capabilities' => ['docs:read', 7], 'budget_policy' => ['max' => 1]]);
+        $lumo->agents->register('Bot', 'cid', capabilities: ['docs:read']);
+        self::assertSame(['client_id' => 'cid', 'name' => 'Bot', 'capabilities' => ['docs:read']], $this->fake->lastJson());
+        self::assertSame(['docs:read'], $lumo->agents->capabilities());
     }
 
     public function testAgentsReportUsage(): void
@@ -328,6 +328,7 @@ final class ResourcesTest extends TestCase
         self::assertSame([], Delegation::parseActorChain('garbage'));
 
         $lumo = $this->client();
-        self::assertStringContainsString('prompt=consent&access_type=offline', $lumo->delegation->consentUrl('cid', 'https://app/cb', ['read:documents']));
+        self::assertStringContainsString('prompt=consent&access_type=offline', $lumo->delegation->consentUrl('cid', 'https://app/cb', ['documents:read']));
+        self::assertStringContainsString('scope=documents%3Aread', $lumo->delegation->consentUrl('cid', 'https://app/cb'));
     }
 }

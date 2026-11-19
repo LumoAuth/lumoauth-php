@@ -19,10 +19,14 @@ final class Delegation
         $this->auth = new Auth($http);
     }
 
-    /** @param list<string>|null $scopes */
+    /**
+     * The URL where a user grants the agent delegated access. Without scopes it asks for `documents:read`.
+     *
+     * @param list<string>|null $scopes
+     */
     public function consentUrl(string $clientId, string $redirectUri, ?array $scopes = null, ?string $state = null): string
     {
-        return $this->auth->authorizationUrl($clientId, $redirectUri, implode(' ', $scopes ?: ['read:documents']), $state, prompt: 'consent', accessType: 'offline');
+        return $this->auth->authorizationUrl($clientId, $redirectUri, implode(' ', $scopes ?: ['documents:read']), $state, prompt: 'consent', accessType: 'offline');
     }
 
     /** @return array<string, mixed> */
