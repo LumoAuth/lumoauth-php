@@ -50,7 +50,7 @@ use Psr\Http\Message\StreamFactoryInterface;
 final class LumoAuth
 {
     public const DEFAULT_BASE_URL = 'https://app.lumoauth.dev';
-    public const VERSION = '1.6.0';
+    public const VERSION = '1.7.0';
 
     /** The address that every request goes to: the custom domain when one is set, otherwise the base URL. */
     public readonly string $baseUrl;
