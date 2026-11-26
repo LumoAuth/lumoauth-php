@@ -63,6 +63,10 @@ final class Routes
     public const PERMISSIONS_CHECK_ANY = 'permissions.checkAny';
     public const PERMISSIONS_CHECK_BULK = 'permissions.checkBulk';
     public const PERMISSIONS_LIST = 'permissions.list';
+    // ── poppy: Personal Agent Protocol (Poppy 1.0): an organization's own API asks LumoAuth to verify the Poppy-Session header of a request that a personal agent sent it, and looks up or ends Sessions. Called with the credentials of a confidential application whose allowed scopes include poppy:verify, never with a user or agent token
+    public const POPPY_END_SESSION = 'poppy.endSession';
+    public const POPPY_GET_SESSION_STATUS = 'poppy.getSessionStatus';
+    public const POPPY_VERIFY_REQUEST = 'poppy.verifyRequest';
     // ── webauth: Sign-in helpers for applications that render their own sign-in form
     public const WEB_CHECK_EMAIL = 'web.checkEmail';
     public const WEB_MAGIC_LINK = 'web.magicLink';
@@ -112,6 +116,9 @@ final class Routes
         'permissions.checkAny' => ['POST', '/api/v1/authz/check-any'],
         'permissions.checkBulk' => ['POST', '/api/v1/authz/check-bulk'],
         'permissions.list' => ['GET', '/api/v1/authz/permissions'],
+        'poppy.endSession' => ['POST', '/orgs/{orgId}/api/v1/poppy/sessions/end'],
+        'poppy.getSessionStatus' => ['POST', '/orgs/{orgId}/api/v1/poppy/sessions/status'],
+        'poppy.verifyRequest' => ['POST', '/orgs/{orgId}/api/v1/poppy/sessions/verify'],
         'web.checkEmail' => ['POST', '/orgs/{orgId}/api/v1/oauth/check-email'],
         'web.magicLink' => ['POST', '/orgs/{orgId}/api/v1/oauth/magic-link'],
         'zanzibar.check' => ['POST', '/api/v1/authz/zanzibar/check'],

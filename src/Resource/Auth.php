@@ -45,7 +45,6 @@ final class Auth
         ?string $accessType = null,
         ?array $extra = null,
     ): string {
-        [, $path] = $this->http->route(Routes::OAUTH_AUTHORIZE);
         $params = ['response_type' => $responseType, 'client_id' => $clientId, 'redirect_uri' => $redirectUri, 'scope' => $scope];
         if ($state !== null) {
             $params['state'] = $state;
@@ -64,7 +63,7 @@ final class Auth
             $params = array_merge($params, $extra);
         }
 
-        return $this->http->baseUrl() . $path . '?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+        return $this->http->url(Routes::OAUTH_AUTHORIZE) . '?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
     }
 
     /** @return array<string, mixed> */

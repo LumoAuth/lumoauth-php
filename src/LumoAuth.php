@@ -14,6 +14,7 @@ use LumoAuth\Resource\Delegation;
 use LumoAuth\Resource\Jit;
 use LumoAuth\Resource\Mcp;
 use LumoAuth\Resource\Permissions;
+use LumoAuth\Resource\Poppy;
 use LumoAuth\Resource\Zanzibar;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
@@ -29,9 +30,19 @@ use Psr\Http\Message\StreamFactoryInterface;
  *
  * Every constructor argument falls back to an environment variable:
  *
- *     baseUrl → LUMOAUTH_URL        (default https://app.lumoauth.dev)
- *     orgId   → LUMOAUTH_ORG_ID
- *     apiKey  → LUMOAUTH_API_KEY
+ *     baseUrl      → LUMOAUTH_URL        (default https://app.lumoauth.dev)
+ *     orgId        → LUMOAUTH_ORG_ID
+ *     apiKey       → LUMOAUTH_API_KEY
+ *     clientId     → LUMOAUTH_CLIENT_ID
+ *     clientSecret → LUMOAUTH_CLIENT_SECRET
+ *     customDomain → LUMOAUTH_CUSTOM_DOMAIN
+ *
+ * With a custom domain (`customDomain: 'auth.acme.com'`) every request goes to
+ * that domain, no path carries `/orgs/{orgId}`, and orgId is not needed. The
+ * custom domain wins over baseUrl.
+ *
+ * The client ID and the client secret are used only by the `poppy` namespace,
+ * which authenticates with HTTP Basic as a confidential application.
  *
  * Transport is PSR-18: pass your own client and PSR-17 factories, or let
  * php-http/discovery find them (Guzzle, Symfony HttpClient, …).
@@ -41,8 +52,11 @@ final class LumoAuth
     public const DEFAULT_BASE_URL = 'https://app.lumoauth.dev';
     public const VERSION = '1.6.0';
 
+    /** The address that every request goes to: the custom domain when one is set, otherwise the base URL. */
     public readonly string $baseUrl;
     public readonly ?string $orgId;
+    /** The organization's custom domain as `https://host[:port]`, or null on the platform host. */
+    public readonly ?string $customDomain;
 
     public readonly Auth $auth;
     public readonly Permissions $permissions;
@@ -52,6 +66,7 @@ final class LumoAuth
     public readonly Approvals $approvals;
     public readonly Jit $jit;
     public readonly Mcp $mcp;
+    public readonly Poppy $poppy;
     public readonly Delegation $delegation;
 
     private readonly HttpClient $http;
@@ -59,6 +74,11 @@ final class LumoAuth
 
     /**
      * @param (callable(): ?string)|null $tokenProvider zero-argument callable returning a bearer token; when it yields one it wins over $apiKey
+     * @param string|null $clientId     client ID of a confidential application, for the `poppy` namespace
+     * @param string|null $clientSecret its client secret
+     * @param string|null $customDomain the organization's own domain, as a host name or an https:// origin
+     *
+     * @throws LumoAuthConfigError when $customDomain has a path, a query, a fragment or credentials, or another scheme
      */
     public function __construct(
         ?string $apiKey = null,
@@ -68,12 +88,27 @@ final class LumoAuth
         ?ClientInterface $httpClient = null,
         ?RequestFactoryInterface $requestFactory = null,
         ?StreamFactoryInterface $streamFactory = null,
+        ?string $clientId = null,
+        #[\SensitiveParameter]
+        ?string $clientSecret = null,
+        ?string $customDomain = null,
     ) {
-        $this->baseUrl = rtrim($baseUrl ?: (self::env('LUMOAUTH_URL') ?? self::DEFAULT_BASE_URL), '/');
+        $customDomain = trim((string) $customDomain) !== '' ? $customDomain : self::env('LUMOAUTH_CUSTOM_DOMAIN');
         $this->orgId = $orgId ?: self::env('LUMOAUTH_ORG_ID');
         $apiKey = $apiKey ?: self::env('LUMOAUTH_API_KEY');
 
-        $this->http = new HttpClient($this->baseUrl, $this->orgId, $apiKey, $tokenProvider, $httpClient, $requestFactory, $streamFactory);
+        $this->http = new HttpClient(
+            rtrim($baseUrl ?: (self::env('LUMOAUTH_URL') ?? self::DEFAULT_BASE_URL), '/'),
+            $this->orgId,
+            $apiKey,
+            $tokenProvider,
+            $httpClient,
+            $requestFactory,
+            $streamFactory,
+            $customDomain,
+        );
+        $this->customDomain = $this->http->customDomain();
+        $this->baseUrl = $this->http->baseUrl();
 
         $this->auth = new Auth($this->http);
         $this->permissions = new Permissions($this->http);
@@ -83,6 +118,11 @@ final class LumoAuth
         $this->approvals = new Approvals($this->http);
         $this->jit = new Jit($this->http);
         $this->mcp = new Mcp($this->http);
+        $this->poppy = new Poppy(
+            $this->http,
+            $clientId ?: self::env('LUMOAUTH_CLIENT_ID'),
+            $clientSecret ?: self::env('LUMOAUTH_CLIENT_SECRET'),
+        );
         $this->delegation = new Delegation($this->http);
     }
 
@@ -93,6 +133,22 @@ final class LumoAuth
     }
 
     /**
+     * The OAuth and OpenID Connect issuer of the organization: the `iss` that its
+     * access tokens and ID tokens name. Use it when you verify a token with your own JWT
+     * library. On a custom domain it is the bare domain. On the platform host it is
+     * `<base URL>/orgs/<organization>/api/v1`.
+     *
+     * AAuth is different: its issuer keeps the platform form on a custom domain. Use
+     * `AAuthClient::issuer()` for AAuth.
+     *
+     * @throws LumoAuthConfigError on the platform host without an orgId
+     */
+    public function issuer(): string
+    {
+        return $this->http->issuer();
+    }
+
+    /**
      * Escape hatch to the full generated REST surface (`lumoauth/api-client`):
      * a `LumoAuth\ApiClient\Configuration` carrying this client's base URL and
      * credential, ready for any generated API class.
@@ -100,6 +156,8 @@ final class LumoAuth
      *     $users = new \LumoAuth\ApiClient\Api\AdminUsersApi(null, $lumo->api());
      *
      * @return \LumoAuth\ApiClient\Configuration
+     *
+     * @throws LumoAuthConfigError when the generated client is not installed, or when this client has a custom domain
      */
     public function api(): object
     {
@@ -107,6 +165,10 @@ final class LumoAuth
             return $this->api;
         }
         $class = 'LumoAuth\\ApiClient\\Configuration';
+        if ($this->customDomain !== null) {
+            // Its paths carry /orgs/{orgId}, and a custom domain answers 404 to those.
+            throw new LumoAuthConfigError('The generated client calls the platform address, and its paths carry /orgs/{orgId}. Use a LumoAuth client without customDomain for api().');
+        }
         if (!class_exists($class)) {
             throw new LumoAuthConfigError('The generated client is not installed: composer require lumoauth/api-client');
         }

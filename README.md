@@ -23,6 +23,9 @@ or [`lumoauth/laravel`](https://packagist.org/packages/lumoauth/laravel) as well
 composer require lumoauth/lumoauth guzzlehttp/guzzle
 ```
 
+The command installs the latest version.
+[Packagist](https://packagist.org/packages/lumoauth/lumoauth) lists the versions.
+
 ## Quick start
 
 ```php
@@ -46,8 +49,10 @@ Every argument is optional. A missing value is read from the environment.
 |---|---|---|
 | `apiKey` | `LUMOAUTH_API_KEY` | none; sent as `X-API-Key` |
 | `baseUrl` | `LUMOAUTH_URL` | `https://app.lumoauth.dev` (EU: `https://eu.app.lumoauth.dev`) |
-| `orgId` | `LUMOAUTH_ORG_ID` | none; needed for calls inside an organization |
+| `orgId` | `LUMOAUTH_ORG_ID` | none; needed for calls inside an organization, unless `customDomain` is set |
 | `tokenProvider` | none | a callable with no arguments that returns a bearer token; it wins over `apiKey` |
+| `clientId`, `clientSecret` | `LUMOAUTH_CLIENT_ID`, `LUMOAUTH_CLIENT_SECRET` | none; the credentials of a confidential application, used only by `poppy` |
+| `customDomain` | `LUMOAUTH_CUSTOM_DOMAIN` | none; the organization's own domain, such as `auth.acme.com`. It replaces `baseUrl`. |
 | `httpClient`, `requestFactory`, `streamFactory` | none | discovered |
 
 ```php
@@ -56,6 +61,42 @@ $lumo = new LumoAuth(apiKey: 'lmk_…', orgId: 'acme-corp');    // explicit
 $lumo = new LumoAuth(tokenProvider: fn () => $session->get('access_token'));
 ```
 
+## Use a custom domain
+
+An organization can serve LumoAuth on its own domain, for example
+`https://auth.acme.com`. Pass the domain as `customDomain`, and the client sends every
+request to it:
+
+```php
+use LumoAuth\LumoAuth;
+
+$lumo = new LumoAuth(
+    customDomain: 'auth.acme.com',           // or 'https://auth.acme.com'
+    apiKey: getenv('LUMOAUTH_API_KEY'),
+);
+
+if ($lumo->permissions->check('document.edit')) {
+    // allowed
+}
+
+$issuer = $lumo->issuer();   // https://auth.acme.com
+```
+
+- **The organization ID is not needed.** When you pass `orgId` too, the SDK never puts it
+  in a path.
+- **No path has an `/orgs/...` segment.** `/orgs/acme-corp/api/v1/oauth/token` is
+  `/api/v1/oauth/token` on the custom domain. `/api/v1/authz/check` stays the same.
+- **The issuer is the bare domain,** `https://auth.acme.com`. `$lumo->issuer()` returns it.
+  AAuth is the exception: its issuer keeps the platform form, and `AAuthClient::issuer()`
+  returns it.
+- **The custom domain wins over `baseUrl`.** The SDK does not use the base URL for any
+  request.
+
+The value is a host name or an `https://` origin. A value with a path, a query, a
+fragment or credentials throws `LumoAuthConfigError` when the client is created. The
+generated client of `api()` cannot use a custom domain: create a second client without
+`customDomain` for it.
+
 ## Credentials and scopes
 
 | Credential | What it can call |
@@ -63,6 +104,7 @@ $lumo = new LumoAuth(tokenProvider: fn () => $session->get('access_token'));
 | Organization API key (`lmk_…`) | Permission checks, Zanzibar checks and the generated admin API. ABAC, agent, approval and JIT calls do not accept API keys. |
 | User access token (`tokenProvider`) | Calls made for the signed-in user. Some calls need a scope; see below. |
 | Agent token or agent API key `agk_…` (`tokenProvider`) | The agent calls, permission checks and Zanzibar checks, limited by the agent's capabilities |
+| Client ID and client secret of a confidential application (`clientId`, `clientSecret`) | Only the `poppy` calls, with HTTP Basic. The application needs the `poppy:verify` scope. |
 
 A user access token needs these scopes. The blanket `admin` scope satisfies all of them.
 
@@ -91,6 +133,7 @@ users in and list their permissions, request `authz:read` together with `openid 
 | `auth` | `authorizationUrl(...)`, `exchangeCode(...)`, `refreshToken(...)`, `clientCredentials(...)`, `tokenExchange(...)`, `revoke(...)`, `userinfo()` |
 | `delegation` | `exchange($subjectToken, $actorToken, resource: 'https://api.example.com')`, `Delegation::parseActorChain($jwt)` |
 | `mcp` | `getToken('https://mcp.example.com/mcp')`, `authorizeTool(serverId: 'mcp_…', subjectType: 'user', subjectId: $sub, tool: 'search')` |
+| `poppy` | `verifyRequest($method, $url, $headers, requiredScope: 'orders:read')`, `guard($publicOrigin)->verify(...)`, `getSessionStatus($personalAgent, $sid)`, `endSession($personalAgent, $sid)` |
 
 **Checks about another subject.** The permission checks take `userId:` (the LumoAuth user
 ID, a UUID: the `sub` of the user's tokens) or `agentId:` (an `agt_…` ID). The SDK sends
@@ -126,6 +169,69 @@ passes the `sub` of the verified MCP token as the subject. An agent can ask abou
 with `agents->authorizeMcpTool($serverId, $tool)`. `$serverId` is the registered `mcp_…`
 ID. When LumoAuth denies the tool, both methods return a decision with `allowed` set to
 `false` and do not throw.
+
+## Verify requests from personal agents
+
+A personal agent is an AI assistant that acts for one person, and it sends a
+`Poppy-Session` header to your API, as the Personal Agent Protocol defines. The `poppy`
+namespace asks LumoAuth to verify that header. The answer says who the request is from:
+the personal agent, the user, the Session and the account.
+
+These calls authenticate with HTTP Basic as a confidential application of your
+organization. They never send the API key or a bearer token. The application needs the
+`poppy:verify` scope among its allowed scopes.
+
+```php
+use LumoAuth\Error\LumoAuthError;
+use LumoAuth\LumoAuth;
+
+$lumo = new LumoAuth(
+    orgId: 'acme-corp',
+    clientId: getenv('LUMOAUTH_CLIENT_ID'),
+    clientSecret: getenv('LUMOAUTH_CLIENT_SECRET'),
+);
+
+try {
+    $who = $lumo->poppy->verifyRequest(
+        method: $_SERVER['REQUEST_METHOD'],
+        url: 'https://shop.example.com' . $_SERVER['REQUEST_URI'],   // the origin from your configuration
+        headers: getallheaders(),
+        requiredScope: 'orders:read',
+    );
+} catch (LumoAuthError $e) {
+    error_log($e->getMessage());   // about your own application: never send it to the personal agent
+    http_response_code(502);
+    exit;
+}
+
+if (!$who->active) {
+    $who->response->send();   // the status, the headers and the body that LumoAuth gave
+    exit;
+}
+
+header('Content-Type: application/json');
+echo json_encode(['account' => $who->account->sub, 'agent' => $who->clientId]);
+```
+
+- **The public origin comes from your configuration.** Never build the URL from the
+  `Host` header. `$lumo->poppy->guard($publicOrigin)` returns a `PoppyGuard`. Its
+  `verify($method, $target, $headers)` builds the URL from the origin and the raw request
+  target.
+- **Only five headers are sent to LumoAuth:** `Poppy-Session`, `Poppy-Version`,
+  `Poppy-Extensions`, `Authorization` and `DPoP`. Pass all the headers of the request.
+- **A rejection is a result.** `active` is `false`, and `response` holds the status, the
+  headers and the body for the personal agent. Relay it unchanged with `send()` or
+  `toPsrResponse()`.
+- **An SDK error is never relayed.** It is about your own application or about the
+  connection. Answer the personal agent with a 5xx status.
+- **Sessions.** `getSessionStatus($who->clientId, $who->session->sid)` returns the state
+  of a Session, and `endSession(...)` ends it.
+
+In Symfony, use the `#[RequirePoppySession]` attribute of `lumoauth/symfony-bundle`. In
+Laravel, use the `lumoauth.poppy` middleware of `lumoauth/laravel`. The
+[full guide](https://github.com/lumoauth/sdk-php#verify-requests-from-personal-agents)
+has both examples, and the LumoAuth documentation describes the endpoints:
+[Session verification](https://docs.lumoauth.dev/agents/personal-agent-protocol-verify).
 
 ## Agents
 
@@ -175,7 +281,7 @@ also have `statusCode` and the decoded `body`.
 | `LumoAuthRateLimitError` | 429. `retryAfter` is the wait in seconds. |
 | `LumoAuthApiError` | any other error status |
 | `LumoAuthValidationError` | bad input, caught before the request |
-| `LumoAuthConfigError` | a missing `orgId` or a missing `ext-sodium` |
+| `LumoAuthConfigError` | a missing `orgId`, a custom domain with a path, a missing `ext-sodium`, or a `poppy` call without a client ID and client secret |
 | `LumoAuthNetworkError` | no response (DNS, TLS, timeout) |
 | `LumoAuthApprovalNotDeliveredError` | no push prompt was sent. `reason` is `email_fallback_sent` or `no_enrolled_device`. |
 

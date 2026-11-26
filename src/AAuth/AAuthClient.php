@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LumoAuth\AAuth;
 
 use LumoAuth\Error\LumoAuthApiError;
+use LumoAuth\Error\LumoAuthError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
 use LumoAuth\Routes;
@@ -17,14 +18,26 @@ use Psr\Http\Message\ResponseInterface;
  *
  *     $aauth = new AAuthClient($privateKeyPem, orgId: 'acme-corp', http: $lumo->http());
  *     $grant = $aauth->requestAuthorization($resourceToken, 'read write', agentToken: $agentJwt);
+ *
+ * The addresses come from the transport. When `$lumo` has a custom domain, the token
+ * endpoint and the issuer metadata are on that domain without `/orgs/{orgId}`, the
+ * signature covers that URL, and `orgId` is not needed.
+ *
+ * The AAuth issuer is an exception to the custom domain rule: LumoAuth names it with
+ * the platform address on every host. See {@see self::issuer()}.
  */
 final class AAuthClient
 {
     private readonly Signer $signer;
+    private ?string $issuer;
 
-    public function __construct(string $privateKey, private readonly HttpClient $http, private readonly ?string $orgId = null)
+    /**
+     * @param string|null $issuer the AAuth issuer, when you want to set it yourself; by default issuer() finds it
+     */
+    public function __construct(string $privateKey, private readonly HttpClient $http, private readonly ?string $orgId = null, ?string $issuer = null)
     {
         $this->signer = new Signer($privateKey);
+        $this->issuer = $issuer !== null && trim($issuer) !== '' ? rtrim(trim($issuer), '/') : null;
     }
 
     public function signer(): Signer
@@ -98,12 +111,54 @@ final class AAuthClient
         return $response;
     }
 
-    /** `/.well-known/aauth-issuer` of the authorization server. @return array<string, mixed> */
+    /**
+     * The AAuth issuer: the `iss` of the organization's AAuth tokens, and the audience
+     * that an agent token addresses. It always has the platform form,
+     * `https://app.lumoauth.dev/orgs/acme-corp/api/v1`, also when the requests go to a
+     * custom domain. It is not LumoAuth::issuer(), which is the OAuth and OpenID Connect
+     * issuer and is the bare domain there.
+     *
+     * - An issuer that was given to the constructor is returned as it is.
+     * - On the platform host with an organization ID, the issuer is built from the base
+     *   URL and the organization.
+     * - Otherwise, and always with a custom domain, the issuer is read from the `issuer`
+     *   member of the issuer metadata document and kept for later calls. It is never
+     *   built from the custom domain.
+     *
+     * @throws LumoAuthError when the metadata document names no issuer
+     */
+    public function issuer(): string
+    {
+        if ($this->issuer !== null) {
+            return $this->issuer;
+        }
+        $orgId = $this->orgId ?? $this->http->orgId();
+        if ($this->http->customDomain() === null && $orgId !== null && $orgId !== '') {
+            return $this->issuer = $this->http->baseUrl() . '/orgs/' . rawurlencode($orgId) . '/api/v1';
+        }
+        $issuer = $this->discoverIssuer()['issuer'] ?? null;
+        if (!is_string($issuer) || trim($issuer) === '') {
+            throw new LumoAuthError('The AAuth issuer metadata names no issuer. Pass the issuer to the AAuthClient constructor.');
+        }
+
+        return $this->issuer = rtrim($issuer, '/');
+    }
+
+    /**
+     * The AAuth issuer metadata of the authorization server: the organization's
+     * document when this client has an organization ID or the transport has a custom
+     * domain, otherwise the platform's `/.well-known/aauth-issuer`. On a custom domain
+     * the document is fetched from the domain, and the issuer and the endpoints that it
+     * names have the platform form.
+     *
+     * @return array<string, mixed>
+     */
     public function discoverIssuer(): array
     {
-        $path = $this->orgId !== null ? $this->http->route(Routes::AAUTH_ISSUER_METADATA, ['orgId' => $this->orgId])[1] : Routes::get(Routes::WELLKNOWN_AAUTH_ISSUER)[1];
+        $ofOrganization = $this->orgId !== null || $this->http->customDomain() !== null;
+        $url = $ofOrganization ? $this->http->url(Routes::AAUTH_ISSUER_METADATA, $this->orgParams()) : $this->http->url(Routes::WELLKNOWN_AAUTH_ISSUER);
 
-        return (array) $this->http->request('GET', $path, auth: false);
+        return (array) $this->http->request('GET', $url, auth: false);
     }
 
     /** `/.well-known/aauth-resource` of a resource server. @return array<string, mixed> */
@@ -112,11 +167,16 @@ final class AAuthClient
         return (array) $this->http->request('GET', rtrim($resourceUrl, '/') . '/.well-known/aauth-resource', auth: false);
     }
 
+    /** The token endpoint. Requests to it are signed over exactly this URL. */
     public function tokenUrl(): string
     {
-        $params = $this->orgId !== null ? ['orgId' => $this->orgId] : [];
+        return $this->http->url(Routes::AAUTH_AGENT_TOKEN, $this->orgParams());
+    }
 
-        return $this->http->baseUrl() . $this->http->route(Routes::AAUTH_AGENT_TOKEN, $params)[1];
+    /** @return array<string, string> */
+    private function orgParams(): array
+    {
+        return $this->orgId !== null ? ['orgId' => $this->orgId] : [];
     }
 
     /** @param array<string, mixed> $body */

@@ -31,6 +31,9 @@ use Psr\Http\Message\StreamFactoryInterface;
  *   bodies (sdk-contract/errors.json).
  * - Wraps transport exceptions in LumoAuthNetworkError.
  * - Returns decoded JSON (array|scalar) or null for 204 / empty bodies.
+ * - Holds the one address rule of the SDK ({@see self::route()}): on the platform
+ *   host an organization's routes carry `/orgs/{orgId}`; on the organization's
+ *   custom domain no path carries that segment, and the domain is the base URL.
  */
 final class HttpClient
 {
@@ -42,14 +45,24 @@ final class HttpClient
         429 => LumoAuthRateLimitError::class,
     ];
 
+    /** The path segment that names the organization on the platform host. A custom domain has none. */
+    private const ORG_SEGMENT = '/orgs/{orgId}';
+
     private readonly string $baseUrl;
+    private readonly ?string $customDomain;
     private readonly ClientInterface $client;
     private readonly RequestFactoryInterface $requestFactory;
     private readonly StreamFactoryInterface $streamFactory;
     /** @var (\Closure(): ?string)|null */
     private readonly ?\Closure $tokenProvider;
 
-    /** @param (callable(): ?string)|null $tokenProvider */
+    /**
+     * @param (callable(): ?string)|null $tokenProvider
+     * @param string|null $customDomain the organization's own domain (`auth.acme.com` or `https://auth.acme.com`);
+     *                                  when it is set, it replaces $baseUrl for every request
+     *
+     * @throws LumoAuthConfigError when $customDomain is not a host name or an https:// origin
+     */
     public function __construct(
         string $baseUrl,
         private readonly ?string $orgId = null,
@@ -58,17 +71,78 @@ final class HttpClient
         ?ClientInterface $client = null,
         ?RequestFactoryInterface $requestFactory = null,
         ?StreamFactoryInterface $streamFactory = null,
+        ?string $customDomain = null,
     ) {
-        $this->baseUrl = rtrim($baseUrl, '/');
+        $this->customDomain = self::normalizeCustomDomain($customDomain);
+        // A custom domain wins: the base URL is not used for any request.
+        $this->baseUrl = $this->customDomain ?? rtrim($baseUrl, '/');
         $this->tokenProvider = $tokenProvider === null ? null : \Closure::fromCallable($tokenProvider);
         $this->client = $client ?? Psr18ClientDiscovery::find();
         $this->requestFactory = $requestFactory ?? Psr17FactoryDiscovery::findRequestFactory();
         $this->streamFactory = $streamFactory ?? Psr17FactoryDiscovery::findStreamFactory();
     }
 
+    /** The address that every request goes to: the custom domain when one is set, otherwise the base URL. */
     public function baseUrl(): string
     {
         return $this->baseUrl;
+    }
+
+    /** The custom domain as `https://host[:port]`, or null when the client uses the platform host. */
+    public function customDomain(): ?string
+    {
+        return $this->customDomain;
+    }
+
+    /**
+     * The OAuth and OpenID Connect issuer of the organization: the value of `iss` in its
+     * access tokens and ID tokens. On a custom domain it is the bare domain. On the
+     * platform host it is `<base URL>/orgs/<organization>/api/v1`, which needs the
+     * organization ID. The AAuth issuer is not this value on a custom domain: see
+     * AAuthClient::issuer().
+     */
+    public function issuer(): string
+    {
+        return $this->customDomain ?? $this->baseUrl . $this->orgPath('');
+    }
+
+    /**
+     * The full URL of a route from the registry, for addresses that are not sent by
+     * this client, such as a sign-in redirect.
+     *
+     * @param array<string, string|int> $pathParams
+     */
+    public function url(string $route, array $pathParams = []): string
+    {
+        return $this->baseUrl . $this->route($route, $pathParams)[1];
+    }
+
+    /**
+     * Check a custom domain and bring it to the form `https://<lower-case host>[:port]`.
+     * A host name gets `https://`. `http://` is accepted only for `localhost`,
+     * `127.0.0.1` and `[::1]`. An empty or blank value means "not set" and gives null.
+     *
+     * @throws LumoAuthConfigError for a value with a path, a query, a fragment or credentials, and for any other scheme
+     */
+    public static function normalizeCustomDomain(?string $customDomain): ?string
+    {
+        $value = trim((string) $customDomain);
+        if ($value === '') {
+            return null;
+        }
+        $origin = preg_match('#^[a-z][a-z0-9+.\-]*://#i', $value) === 1 ? $value : 'https://' . $value;
+        if (preg_match('#^(https?)://(\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.\-]*[a-z0-9])?)(:[0-9]{1,5})?/?\z#i', $origin, $m) !== 1) {
+            throw new LumoAuthConfigError(
+                'The custom domain must be a host name or an https:// origin, such as auth.acme.com or https://auth.acme.com, without a path, a query, a fragment or credentials.',
+            );
+        }
+        $scheme = strtolower($m[1]);
+        $host = strtolower($m[2]);
+        if ($scheme === 'http' && !in_array($host, ['localhost', '127.0.0.1', '[::1]'], true)) {
+            throw new LumoAuthConfigError('The custom domain must use https://. http:// is accepted only for localhost, 127.0.0.1 and [::1].');
+        }
+
+        return $scheme . '://' . $host . ($m[3] ?? '');
     }
 
     public function orgId(): ?string
@@ -89,27 +163,44 @@ final class HttpClient
         return is_string($t) && $t !== '' ? $t : null;
     }
 
-    /** Prefix `$path` with the org-scoped API base (`/orgs/{org}/api/v1`). */
+    /**
+     * Prefix `$path` with the API base of the organization: `/orgs/{org}/api/v1` on
+     * the platform host, and `/api/v1` on a custom domain, where no organization ID
+     * is needed.
+     */
     public function orgPath(string $path): string
     {
+        if ($this->customDomain !== null) {
+            return '/api/v1' . $path;
+        }
+
         return '/orgs/' . rawurlencode($this->requireOrgId('this call')) . '/api/v1' . $path;
     }
 
     /**
-     * Resolve a route from the registry to [method, concrete path], filling
-     * `{orgId}` from the client when the caller did not pass it.
+     * Resolve a route from the registry to [method, concrete path]. This is the one
+     * place that applies the address rule, and every namespace goes through it.
+     *
+     * - On the platform host, `{orgId}` is filled from the client when the caller
+     *   did not pass it.
+     * - On a custom domain, the leading `/orgs/{orgId}` segment is removed. An
+     *   organization ID is not needed, and one that is given is never put in the
+     *   path. A route without that segment keeps its path.
      *
      * @param array<string, string|int> $pathParams
      * @return array{0: string, 1: string}
      */
     public function route(string $route, array $pathParams = []): array
     {
-        [, $template] = Routes::get($route);
+        [$method, $template] = Routes::get($route);
+        if ($this->customDomain !== null && str_starts_with($template, self::ORG_SEGMENT . '/')) {
+            $template = substr($template, strlen(self::ORG_SEGMENT));
+        }
         if (str_contains($template, '{orgId}') && !isset($pathParams['orgId'])) {
             $pathParams['orgId'] = $this->requireOrgId("'$route'");
         }
 
-        return Routes::path($route, $pathParams);
+        return [$method, Routes::buildPath($template, $pathParams)];
     }
 
     /**
@@ -158,6 +249,11 @@ final class HttpClient
      * With `$raw` the PSR-7 response is returned without status mapping
      * (transport errors are still wrapped).
      *
+     * On a custom domain, give the path without the `/orgs/{orgId}` segment, or build
+     * it with orgPath(). A path that starts with the segment of the client's own
+     * organization still works: the segment is removed when the client has that
+     * organization ID. A full URL is sent as it is.
+     *
      * @param array<string, mixed>|null $json
      * @param array<string, string>|null $form
      * @param array<string, string|int|null> $query
@@ -166,7 +262,7 @@ final class HttpClient
      */
     public function request(string $method, string $pathOrUrl, ?array $json = null, ?array $form = null, array $query = [], array $headers = [], bool $auth = true, bool $raw = false, ?string $rawBody = null): mixed
     {
-        $url = preg_match('#^https?://#i', $pathOrUrl) === 1 ? $pathOrUrl : $this->baseUrl . $pathOrUrl;
+        $url = preg_match('#^https?://#i', $pathOrUrl) === 1 ? $pathOrUrl : $this->baseUrl . $this->withoutOwnOrgSegment($pathOrUrl);
         $query = array_filter($query, static fn ($v) => $v !== null);
         if ($query !== []) {
             $url .= (str_contains($url, '?') ? '&' : '?') . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
@@ -234,10 +330,29 @@ final class HttpClient
         throw new LumoAuthApiError($message, $code ?? 'API_ERROR', $status, $body);
     }
 
+    /**
+     * On a custom domain, remove the `/orgs/<own organization>` segment from a path
+     * that a caller built by hand. Only the client's own organization is recognized:
+     * without an organization ID the path is left as it is.
+     */
+    private function withoutOwnOrgSegment(string $path): string
+    {
+        if ($this->customDomain === null || $this->orgId === null || $this->orgId === '') {
+            return $path;
+        }
+        foreach (array_unique(['/orgs/' . rawurlencode($this->orgId), '/orgs/' . $this->orgId]) as $segment) {
+            if (str_starts_with($path, $segment . '/')) {
+                return substr($path, strlen($segment));
+            }
+        }
+
+        return $path;
+    }
+
     private function requireOrgId(string $what): string
     {
         if ($this->orgId === null || $this->orgId === '') {
-            throw new LumoAuthConfigError("orgId is required for $what — pass orgId to the client constructor or set LUMOAUTH_ORG_ID.");
+            throw new LumoAuthConfigError("orgId is required for $what — pass orgId to the client constructor or set LUMOAUTH_ORG_ID. A client with customDomain needs no orgId.");
         }
 
         return $this->orgId;
