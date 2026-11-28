@@ -4,14 +4,48 @@ declare(strict_types=1);
 
 namespace LumoAuth\Resource;
 
+use LumoAuth\Dpop\DpopProofSigner;
+use LumoAuth\Error\LumoAuthApiError;
+use LumoAuth\Error\LumoAuthApprovalDeniedError;
+use LumoAuth\Error\LumoAuthApprovalTimeoutError;
+use LumoAuth\Error\LumoAuthTokenError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
+use LumoAuth\Jose\Base64Url;
+use LumoAuth\Jose\Jwk;
+use LumoAuth\Jose\Jws;
+use LumoAuth\Jose\SigningKey;
+use LumoAuth\OAuth\BackchannelAuthorization;
+use LumoAuth\OAuth\ClientAttestation;
+use LumoAuth\OAuth\ClientAuth;
+use LumoAuth\OAuth\DeviceAuthorization;
+use LumoAuth\OAuth\PushedAuthorizationRequest;
 use LumoAuth\Routes;
+use LumoAuth\Verify\JwksCache;
 
-/** OAuth 2.1 / OIDC: authorization URL, token-endpoint grants, revocation, userinfo. */
+/**
+ * OAuth 2.1 / OIDC: authorization URL, token-endpoint grants, revocation, userinfo,
+ * the device authorization grant (RFC 8628), pushed authorization requests (RFC 9126),
+ * CIBA for an application, introspection (RFC 7662), dynamic client registration
+ * (RFC 7591 / 7592), signed request objects (RFC 9101), JARM response verification and
+ * attestation-based client authentication.
+ *
+ * The calls that authenticate an application take a ClientAuth. Without one they use
+ * the client ID and secret that the LumoAuth client was created with (HTTP Basic), or
+ * the client ID alone (a public client).
+ */
 final class Auth
 {
     public const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
+    public const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
+    public const CIBA_GRANT = 'urn:openid:params:grant-type:ciba';
+    /** The `typ` of a signed request object (RFC 9101 section 4). */
+    public const REQUEST_OBJECT_TYP = 'oauth-authz-req+jwt';
+    /** Algorithms that LumoAuth signs and accepts on request objects and JARM responses. */
+    public const SIGNED_MESSAGE_ALGS = ['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512'];
+    /** RFC 8628 section 3.5: a `slow_down` answer adds 5 seconds to the interval. */
+    public const SLOW_DOWN_SECONDS = 5;
+    private const CLOCK_SKEW = 60;
     /**
      * RFC 8693 subject_token_type / actor_token_type values (sdk-contract/token-types.json).
      * The server checks the token against the declared type and answers a mismatch
@@ -29,8 +63,30 @@ final class Auth
     public const ID_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:id_token';
     public const REFRESH_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:refresh_token';
 
-    public function __construct(private readonly HttpClient $http)
-    {
+    /** @var \Closure(float): void */
+    private readonly \Closure $sleep;
+    /** @var \Closure(): float */
+    private readonly \Closure $clock;
+    private ?JwksCache $jwks = null;
+
+    /**
+     * @param string|null $clientId     the application that the client-authenticated calls use by default
+     * @param string|null $clientSecret its secret (HTTP Basic); without it the application is public
+     * @param (callable(float): void)|null $sleep  waits between polls (tests pass a fake)
+     * @param (callable(): float)|null     $clock  seconds since the epoch (tests pass a fake)
+     */
+    public function __construct(
+        private readonly HttpClient $http,
+        private readonly ?string $clientId = null,
+        #[\SensitiveParameter]
+        private readonly ?string $clientSecret = null,
+        ?callable $sleep = null,
+        ?callable $clock = null,
+    ) {
+        $this->sleep = $sleep === null
+            ? static function (float $seconds): void { usleep((int) ($seconds * 1_000_000)); }
+            : \Closure::fromCallable($sleep);
+        $this->clock = $clock === null ? static fn (): float => microtime(true) : \Closure::fromCallable($clock);
     }
 
     /** @param array<string, string>|null $extra */
@@ -67,32 +123,61 @@ final class Auth
         return $this->http->url(Routes::OAUTH_AUTHORIZE) . '?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
     }
 
-    /** @return array<string, mixed> */
-    public function exchangeCode(string $code, string $redirectUri, string $clientId, ?string $clientSecret = null, ?string $codeVerifier = null): array
+    /**
+     * Redeem an authorization code. A client with a key passes $clientAuth
+     * (`ClientAuth::privateKeyJwt()`) instead of $clientSecret; $dpop binds the tokens
+     * to a DPoP key (the same key as at the pushed request, when it carried one).
+     *
+     * @return array<string, mixed>
+     */
+    public function exchangeCode(string $code, string $redirectUri, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?string $codeVerifier = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null): array
     {
-        $data = ['grant_type' => 'authorization_code', 'code' => $code, 'redirect_uri' => $redirectUri, 'client_id' => $clientId];
+        $data = ['grant_type' => 'authorization_code', 'code' => $code, 'redirect_uri' => $redirectUri];
+        $after = $codeVerifier ? ['code_verifier' => $codeVerifier] : [];
+        if ($clientAuth !== null) {
+            if ($clientSecret) {
+                throw new LumoAuthValidationError('Pass clientSecret or clientAuth, not both.');
+            }
+            if ($clientAuth->clientId !== $clientId) {
+                throw new LumoAuthValidationError('clientAuth is for another client than clientId.');
+            }
+
+            return (array) $this->authenticatedCall(Routes::OAUTH_TOKEN, $data, $clientAuth, $dpop, $after);
+        }
+        $data['client_id'] = $clientId;
         if ($clientSecret) {
             $data['client_secret'] = $clientSecret;
         }
-        if ($codeVerifier) {
-            $data['code_verifier'] = $codeVerifier;
-        }
 
-        return $this->tokenRequest($data);
+        return $this->tokenRequest($data + $after, [], $dpop);
     }
 
-    /** @param list<string>|null $scopes @return array<string, mixed> */
-    public function refreshToken(string $refreshToken, string $clientId, ?string $clientSecret = null, ?array $scopes = null): array
+    /**
+     * Refresh tokens. A client with a key passes $clientAuth instead of $clientSecret;
+     * a DPoP-bound refresh token needs a proof of the same key ($dpop).
+     *
+     * @param list<string>|null $scopes @return array<string, mixed>
+     */
+    public function refreshToken(string $refreshToken, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?array $scopes = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null): array
     {
-        $data = ['grant_type' => 'refresh_token', 'refresh_token' => $refreshToken, 'client_id' => $clientId];
+        $data = ['grant_type' => 'refresh_token', 'refresh_token' => $refreshToken];
+        $after = $scopes ? ['scope' => implode(' ', $scopes)] : [];
+        if ($clientAuth !== null) {
+            if ($clientSecret) {
+                throw new LumoAuthValidationError('Pass clientSecret or clientAuth, not both.');
+            }
+            if ($clientAuth->clientId !== $clientId) {
+                throw new LumoAuthValidationError('clientAuth is for another client than clientId.');
+            }
+
+            return (array) $this->authenticatedCall(Routes::OAUTH_TOKEN, $data, $clientAuth, $dpop, $after);
+        }
+        $data['client_id'] = $clientId;
         if ($clientSecret) {
             $data['client_secret'] = $clientSecret;
         }
-        if ($scopes) {
-            $data['scope'] = implode(' ', $scopes);
-        }
 
-        return $this->tokenRequest($data);
+        return $this->tokenRequest($data + $after, [], $dpop);
     }
 
     /**
@@ -101,19 +186,32 @@ final class Auth
      * the application lists audience URIs, $resource must be one of them or start with
      * one (otherwise `invalid_target`).
      *
+     * With $clientSecret the secret is sent in the form body, as before. For a client
+     * with a key, pass $clientAuth (`ClientAuth::privateKeyJwt($clientId, $signer)`)
+     * instead of the secret. $dpop binds the issued token to a DPoP key (RFC 9449); a
+     * `use_dpop_nonce` answer is retried once with the server's nonce.
+     *
      * @param list<string>|null $scopes @return array<string, mixed>
+     *
+     * @throws LumoAuthValidationError before any request when neither or both of $clientSecret and $clientAuth are given
      */
-    public function clientCredentials(string $clientId, string $clientSecret, ?array $scopes = null, ?string $resource = null): array
+    public function clientCredentials(string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?array $scopes = null, ?string $resource = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null): array
     {
-        $data = ['grant_type' => 'client_credentials', 'client_id' => $clientId, 'client_secret' => $clientSecret];
+        if (($clientSecret === null || $clientSecret === '') === ($clientAuth === null)) {
+            throw new LumoAuthValidationError('Pass clientSecret or clientAuth: the client credentials grant needs one way to authenticate.');
+        }
+        if ($clientAuth !== null && $clientAuth->clientId !== $clientId) {
+            throw new LumoAuthValidationError('clientAuth is for another client than clientId.');
+        }
+        $after = [];
         if ($scopes) {
-            $data['scope'] = implode(' ', $scopes);
+            $after['scope'] = implode(' ', $scopes);
         }
         if ($resource) {
-            $data['resource'] = $resource;
+            $after['resource'] = $resource;
         }
 
-        return $this->tokenRequest($data);
+        return (array) $this->authenticatedCall(Routes::OAUTH_TOKEN, ['grant_type' => 'client_credentials'], $clientAuth ?? ClientAuth::secretPost($clientId, (string) $clientSecret), $dpop, $after);
     }
 
     /**
@@ -147,6 +245,8 @@ final class Auth
         ?string $clientSecret = null,
         ?string $clientAssertion = null,
         string $clientAuthMethod = 'client_secret_basic',
+        ?ClientAuth $clientAuth = null,
+        ?DpopProofSigner $dpop = null,
     ): array {
         $data = ['grant_type' => self::TOKEN_EXCHANGE_GRANT, 'subject_token' => $subjectToken, 'subject_token_type' => $subjectTokenType];
         if ($actorToken) {
@@ -162,9 +262,16 @@ final class Auth
         if ($scopes) {
             $data['scope'] = implode(' ', $scopes);
         }
+        if ($clientAuth !== null) {
+            if ($clientId !== null || $clientSecret !== null || $clientAssertion !== null) {
+                throw new LumoAuthValidationError('Pass clientAuth or clientId with clientSecret / clientAssertion, not both.');
+            }
+
+            return (array) $this->authenticatedCall(Routes::OAUTH_TOKEN, $data, $clientAuth, $dpop);
+        }
         $headers = self::clientAuthentication($data, $clientId, $clientSecret, $clientAssertion, $clientAuthMethod);
 
-        return $this->tokenRequest($data, $headers);
+        return $this->tokenRequest($data, $headers, $dpop);
     }
 
     /**
@@ -237,14 +344,503 @@ final class Auth
         return (array) $this->http->call(Routes::OAUTH_USERINFO, headers: $headers);
     }
 
+    // ── Device authorization grant (RFC 8628) ─────────────────────────────
+
+    /**
+     * Start the device authorization grant: LumoAuth answers with a device code (for
+     * this program) and a user code (for the person, who enters it at the verification
+     * address on another device). Then call pollDeviceToken().
+     *
+     *     $device = $lumo->auth->deviceAuthorization(['openid', 'offline_access'], clientAuth: ClientAuth::none('client_…'));
+     *     echo "Open {$device->verificationUri} and enter {$device->userCode}\n";
+     *     $tokens = $lumo->auth->pollDeviceToken($device, clientAuth: ClientAuth::none('client_…'));
+     *
+     * A public client sends its client ID only; a confidential client authenticates as
+     * at the token endpoint. The application needs the device code grant.
+     *
+     * @param list<string>|string|null $scopes
+     */
+    public function deviceAuthorization(array|string|null $scopes = null, ?string $resource = null, ?ClientAuth $clientAuth = null, ?string $clientId = null): DeviceAuthorization
+    {
+        $form = [];
+        $scope = self::scopeString($scopes);
+        if ($scope !== null) {
+            $form['scope'] = $scope;
+        }
+        if ($resource !== null && $resource !== '') {
+            $form['resource'] = $resource;
+        }
+        $auth = $this->resolveClientAuth($clientAuth, $clientId, 'deviceAuthorization()');
+        return DeviceAuthorization::fromArray($this->authenticatedCall(Routes::OAUTH_DEVICE_AUTHORIZATION, $form, $auth));
+    }
+
+    /**
+     * Poll the token endpoint until the person approves the device: wait `interval`
+     * seconds (5 by default) between requests, add 5 seconds on `slow_down`, keep going
+     * on `authorization_pending`, and stop at the deadline (`expiresIn`, or $timeout).
+     *
+     * @param DeviceAuthorization|string $device the answer of deviceAuthorization(), or its device code
+     * @param (callable(): bool)|null $cancelled checked before every request; true stops polling
+     * @return array<string, mixed> the token response
+     *
+     * @throws LumoAuthApprovalDeniedError  the person refused (`access_denied`)
+     * @throws LumoAuthApprovalTimeoutError the code expired (`expired_token`), the deadline passed, or $cancelled said stop
+     */
+    public function pollDeviceToken(
+        DeviceAuthorization|string $device,
+        ?int $interval = null,
+        ?int $expiresIn = null,
+        ?ClientAuth $clientAuth = null,
+        ?string $clientId = null,
+        ?float $timeout = null,
+        ?callable $cancelled = null,
+        ?DpopProofSigner $dpop = null,
+    ): array {
+        $deviceCode = $device instanceof DeviceAuthorization ? $device->deviceCode : $device;
+        if ($deviceCode === '') {
+            throw new LumoAuthValidationError('The device code is empty.');
+        }
+        $interval ??= $device instanceof DeviceAuthorization ? $device->interval : 5;
+        $expiresIn ??= $device instanceof DeviceAuthorization ? $device->expiresIn : null;
+        $auth = $this->resolveClientAuth($clientAuth, $clientId, 'pollDeviceToken()');
+
+        return $this->pollTokenEndpoint(['grant_type' => self::DEVICE_CODE_GRANT, 'device_code' => $deviceCode], $auth, $interval, $timeout ?? $expiresIn, $cancelled, $dpop, 'device');
+    }
+
+    // ── Pushed authorization requests (RFC 9126) ─────────────────────────
+
+    /**
+     * Push the parameters of an authorization request to LumoAuth and get a
+     * `request_uri` for them. The browser then gets an address with only `client_id`
+     * and `request_uri` (authorizationUrlForPushedRequest()), so no parameter travels
+     * through it. Needed when the application has "Require PAR" or a FAPI profile.
+     *
+     *     $pushed = $lumo->auth->pushAuthorizationRequest([
+     *         'response_type' => 'code', 'redirect_uri' => $redirect, 'scope' => 'openid profile',
+     *         'state' => $state, 'code_challenge' => $challenge, 'code_challenge_method' => 'S256',
+     *     ], ClientAuth::secretBasic($clientId, $secret));
+     *     header('Location: ' . $lumo->auth->authorizationUrlForPushedRequest($clientId, $pushed));
+     *
+     * $params may hold a signed request object instead (`['request' => $jwt]`, see
+     * createRequestObject()). $dpop binds the code to a DPoP key.
+     *
+     * @param array<string, string|int> $params
+     */
+    public function pushAuthorizationRequest(array $params, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null): PushedAuthorizationRequest
+    {
+        if (isset($params['request_uri'])) {
+            throw new LumoAuthValidationError('A pushed authorization request cannot carry request_uri (RFC 9126 section 2.1).');
+        }
+        $form = [];
+        foreach ($params as $name => $value) {
+            if ($value !== null && $value !== '') {
+                $form[(string) $name] = (string) $value;
+            }
+        }
+        if (!isset($form['request']) && !isset($form['response_type'])) {
+            $form['response_type'] = 'code';
+        }
+        $auth = $this->resolveClientAuth($clientAuth, isset($form['client_id']) ? $form['client_id'] : null, 'pushAuthorizationRequest()');
+        return PushedAuthorizationRequest::fromArray($this->authenticatedCall(Routes::OAUTH_PAR, $form, $auth, $dpop));
+    }
+
+    /** The authorization address for a pushed request: only `client_id` and `request_uri`. */
+    public function authorizationUrlForPushedRequest(string $clientId, PushedAuthorizationRequest|string $requestUri): string
+    {
+        $uri = $requestUri instanceof PushedAuthorizationRequest ? $requestUri->requestUri : $requestUri;
+        if ($clientId === '' || $uri === '') {
+            throw new LumoAuthValidationError('The client ID and the request_uri are required.');
+        }
+
+        return $this->http->url(Routes::OAUTH_AUTHORIZE) . '?' . http_build_query(['client_id' => $clientId, 'request_uri' => $uri], '', '&', PHP_QUERY_RFC3986);
+    }
+
+    // ── CIBA for an application (OpenID CIBA Core, poll mode) ────────────
+
+    /**
+     * Ask LumoAuth to authenticate a person on their own device: LumoAuth sends them a
+     * push prompt or an e-mail with a link to their sign-in requests, and this program
+     * polls for the tokens with pollBackchannelToken(). Name the person with exactly one
+     * of $loginHint (e-mail address or username), $idTokenHint or $loginHintToken. The
+     * application must be confidential and have CIBA turned on.
+     *
+     * @param list<string>|string $scopes must include `openid`
+     * @param int|null $requestedExpiry seconds that the request stays valid
+     */
+    public function backchannelAuthorize(
+        array|string $scopes,
+        ?string $loginHint = null,
+        ?string $idTokenHint = null,
+        ?string $loginHintToken = null,
+        ?string $bindingMessage = null,
+        ?int $requestedExpiry = null,
+        ?string $acrValues = null,
+        ?ClientAuth $clientAuth = null,
+    ): BackchannelAuthorization {
+        $hints = array_filter(['login_hint' => $loginHint, 'id_token_hint' => $idTokenHint, 'login_hint_token' => $loginHintToken], static fn (?string $v): bool => $v !== null && $v !== '');
+        if (count($hints) !== 1) {
+            throw new LumoAuthValidationError('Name the person with exactly one of loginHint, idTokenHint or loginHintToken.');
+        }
+        $scope = self::scopeString($scopes);
+        if ($scope === null) {
+            throw new LumoAuthValidationError('A backchannel authentication request needs a scope (with openid).');
+        }
+        if ($requestedExpiry !== null && $requestedExpiry < 1) {
+            throw new LumoAuthValidationError('requestedExpiry must be a positive number of seconds.');
+        }
+        $form = ['scope' => $scope] + $hints;
+        foreach (['binding_message' => $bindingMessage, 'acr_values' => $acrValues] as $name => $value) {
+            if ($value !== null && $value !== '') {
+                $form[$name] = $value;
+            }
+        }
+        if ($requestedExpiry !== null) {
+            $form['requested_expiry'] = (string) $requestedExpiry;
+        }
+        $auth = $this->resolveClientAuth($clientAuth, null, 'backchannelAuthorize()');
+        return BackchannelAuthorization::fromArray($this->authenticatedCall(Routes::OAUTH_BACKCHANNEL_AUTHORIZE, $form, $auth));
+    }
+
+    /**
+     * Poll the token endpoint with the CIBA grant until the person answers. The same
+     * rules as pollDeviceToken(): the interval of the request (5 seconds by default),
+     * +5 seconds on `slow_down`, `access_denied` and `expired_token` end the wait.
+     *
+     * @param BackchannelAuthorization|string $request the answer of backchannelAuthorize(), or its auth_req_id
+     * @param (callable(): bool)|null $cancelled checked before every request; true stops polling
+     * @return array<string, mixed> the token response
+     *
+     * @throws LumoAuthApprovalDeniedError  the person refused
+     * @throws LumoAuthApprovalTimeoutError the request expired, the deadline passed, or $cancelled said stop
+     */
+    public function pollBackchannelToken(
+        BackchannelAuthorization|string $request,
+        ?int $interval = null,
+        ?int $expiresIn = null,
+        ?ClientAuth $clientAuth = null,
+        ?float $timeout = null,
+        ?callable $cancelled = null,
+        ?DpopProofSigner $dpop = null,
+    ): array {
+        $authReqId = $request instanceof BackchannelAuthorization ? $request->authReqId : $request;
+        if ($authReqId === '') {
+            throw new LumoAuthValidationError('The auth_req_id is empty.');
+        }
+        $interval ??= $request instanceof BackchannelAuthorization ? $request->interval : 5;
+        $expiresIn ??= $request instanceof BackchannelAuthorization ? $request->expiresIn : null;
+        $auth = $this->resolveClientAuth($clientAuth, null, 'pollBackchannelToken()');
+
+        return $this->pollTokenEndpoint(['grant_type' => self::CIBA_GRANT, 'auth_req_id' => $authReqId], $auth, $interval, $timeout ?? $expiresIn, $cancelled, $dpop, 'backchannel');
+    }
+
+    // ── Introspection (RFC 7662) ─────────────────────────────────────────
+
+    /**
+     * Ask LumoAuth whether a token is active, and for its claims. `['active' => false]`
+     * is a normal answer (expired, revoked, unknown, or a token that was not issued to
+     * this application or to an API in its audience), not an error. A public client
+     * cannot introspect.
+     *
+     * @param string|null $tokenTypeHint `access_token` or `refresh_token`
+     * @return array<string, mixed> the RFC 7662 answer: `active`, and for an active token `sub`, `scope`, `client_id`, `exp`, …
+     */
+    public function introspect(#[\SensitiveParameter] string $token, ?string $tokenTypeHint = null, ?ClientAuth $clientAuth = null): array
+    {
+        if ($token === '') {
+            throw new LumoAuthValidationError('The token to introspect is empty.');
+        }
+        $form = ['token' => $token];
+        if ($tokenTypeHint !== null && $tokenTypeHint !== '') {
+            $form['token_type_hint'] = $tokenTypeHint;
+        }
+        $auth = $this->resolveClientAuth($clientAuth, null, 'introspect()');
+        if ($auth->method === ClientAuth::NONE) {
+            throw new LumoAuthValidationError('A public client cannot introspect tokens (RFC 7662 section 2.1): pass clientAuth with a secret or a key.');
+        }
+        $answer = $this->authenticatedCall(Routes::OAUTH_INTROSPECT, $form, $auth);
+        if (!is_array($answer) || !is_bool($answer['active'] ?? null)) {
+            throw new LumoAuthValidationError('Unexpected introspection response: no "active" member.');
+        }
+
+        return $answer;
+    }
+
+    // ── Dynamic client registration (RFC 7591 / RFC 7592) ────────────────
+
+    /**
+     * Register an OAuth client from its metadata (`client_name`, `redirect_uris`,
+     * `grant_types`, `token_endpoint_auth_method`, `jwks`, …). With $initialAccessToken
+     * it is sent as `Authorization: Bearer`; without one the client's API key is sent
+     * when it has one (it needs the `admin:clients:register` scope), else nothing (open
+     * registration, when the organization allows it).
+     *
+     * The answer holds `client_id`, `client_secret` (for a confidential client),
+     * `registration_access_token` and `registration_client_uri`. Store the secret and the
+     * registration access token like passwords: LumoAuth shows them once.
+     *
+     * @param array<string, mixed> $metadata
+     * @return array<string, mixed>
+     */
+    public function registerClient(array $metadata, #[\SensitiveParameter] ?string $initialAccessToken = null): array
+    {
+        if ($metadata === []) {
+            throw new LumoAuthValidationError('Client metadata is required (at least redirect_uris or grant_types).');
+        }
+        $headers = [];
+        if ($initialAccessToken !== null && $initialAccessToken !== '') {
+            $headers['Authorization'] = 'Bearer ' . $initialAccessToken;
+        } elseif (($apiKey = $this->http->apiKey()) !== null) {
+            $headers['X-API-Key'] = $apiKey;
+        }
+
+        return (array) $this->http->call(Routes::OAUTH_REGISTER_CLIENT, json: $metadata, headers: $headers, auth: false);
+    }
+
+    /**
+     * Read the stored metadata of a registered client with its registration access
+     * token (RFC 7592 section 2.1). The answer never holds the secret or the token.
+     *
+     * @return array<string, mixed>
+     */
+    public function getClientConfiguration(string $clientId, #[\SensitiveParameter] string $registrationAccessToken): array
+    {
+        if ($clientId === '' || $registrationAccessToken === '') {
+            throw new LumoAuthValidationError('The client ID and the registration access token are required.');
+        }
+
+        return (array) $this->http->call(Routes::OAUTH_GET_CLIENT_CONFIGURATION, ['clientId' => $clientId], headers: ['Authorization' => 'Bearer ' . $registrationAccessToken], auth: false);
+    }
+
+    // ── Signed request objects (JAR, RFC 9101) and JARM ──────────────────
+
+    /**
+     * Sign the parameters of an authorization request as a request object: header
+     * `typ: oauth-authz-req+jwt`, `alg` and `kid` of the key; claims = $params plus `iss`
+     * = the client ID, `aud` = the issuer, `iat`, `nbf`, `exp` (at most 10 minutes
+     * later) and a random `jti`. Send it by pushAuthorizationRequest(['request' => $jwt])
+     * or as the `request` parameter. Register the key's public part on the application
+     * (and RS*, PS* or ES* as its algorithm: LumoAuth does not take EdDSA here).
+     *
+     * @param array<string, mixed> $params the authorize parameters (`response_type` defaults to `code`)
+     * @param string|null $clientId defaults to $params['client_id'], then to the client's configured ID
+     * @param int $lifetime seconds until `exp`, 1 to 600
+     */
+    public function createRequestObject(array $params, SigningKey $key, ?string $clientId = null, int $lifetime = 300, ?int $now = null): string
+    {
+        $clientId ??= is_string($params['client_id'] ?? null) ? $params['client_id'] : $this->clientId;
+        if ($clientId === null || $clientId === '') {
+            throw new LumoAuthValidationError('A request object needs the client ID.');
+        }
+        if (!in_array($key->alg, self::SIGNED_MESSAGE_ALGS, true)) {
+            throw new LumoAuthValidationError(sprintf('LumoAuth accepts request objects signed with %s, not %s.', implode(', ', self::SIGNED_MESSAGE_ALGS), $key->alg));
+        }
+        if ($lifetime < 1 || $lifetime > 600) {
+            throw new LumoAuthValidationError('The lifetime of a request object is 1 to 600 seconds.');
+        }
+        foreach (['iss', 'aud', 'iat', 'nbf', 'exp', 'jti', 'request', 'request_uri'] as $reserved) {
+            if (array_key_exists($reserved, $params)) {
+                throw new LumoAuthValidationError(sprintf('"%s" is set by createRequestObject() and cannot be a parameter.', $reserved));
+            }
+        }
+        $now ??= (int) ($this->clock)();
+        $claims = ['response_type' => 'code'] + $params;
+        $claims['client_id'] = $clientId;
+        $claims += [
+            'iss' => $clientId,
+            'aud' => $this->http->issuer(),
+            'iat' => $now,
+            'nbf' => $now,
+            'exp' => $now + $lifetime,
+            'jti' => Base64Url::encode(random_bytes(24)),
+        ];
+
+        return Jws::sign(['typ' => self::REQUEST_OBJECT_TYP], $claims, $key);
+    }
+
+    /**
+     * Verify the `response` JWT of a callback with a JWT response mode (`jwt`,
+     * `query.jwt`, `fragment.jwt`, `form_post.jwt`; JARM) before its code or error is
+     * used: the signature against the organization's keys (from its discovery
+     * document), `iss` = the issuer, `aud` = $clientId, `exp`, and `state` when you pass
+     * $expectedState. `alg: none` and the HMAC algorithms are refused.
+     *
+     * @return array<string, mixed> the response parameters: `code`, `state`, `iss`, or `error`, `error_description`, `state`, `iss`
+     *
+     * @throws LumoAuthTokenError RESPONSE_INVALID (or a key lookup code) when the response is not acceptable
+     */
+    public function verifyAuthorizationResponse(string $responseJwt, ?string $clientId = null, ?string $expectedState = null, ?float $now = null): array
+    {
+        $clientId ??= $this->clientId;
+        if ($clientId === null || $clientId === '') {
+            throw new LumoAuthValidationError('Verifying an authorization response needs the client ID (its aud).');
+        }
+        $refuse = static fn (string $why): LumoAuthTokenError => new LumoAuthTokenError('The authorization response is not acceptable: ' . $why, 'RESPONSE_INVALID');
+        try {
+            $parts = Jws::split($responseJwt);
+        } catch (LumoAuthValidationError) {
+            throw $refuse('it is not a JWT');
+        }
+        $alg = $parts['header']['alg'] ?? null;
+        if (!is_string($alg) || !in_array($alg, self::SIGNED_MESSAGE_ALGS, true)) {
+            throw $refuse(sprintf('the algorithm "%s" is not accepted', is_string($alg) ? $alg : '?'));
+        }
+        $now ??= ($this->clock)();
+        $issuer = $this->http->issuer();
+        $kid = is_string($parts['header']['kid'] ?? null) ? $parts['header']['kid'] : null;
+        $key = $this->jwks()->keyFor($kid, $now);
+        try {
+            $valid = Jwk::verify($key, $alg, $parts['signingInput'], $parts['signature']);
+        } catch (LumoAuthValidationError $e) {
+            throw $refuse('the signing key does not fit: ' . $e->getMessage());
+        }
+        if (!$valid) {
+            throw $refuse('the signature is invalid');
+        }
+        $claims = $parts['payload'];
+        if (!is_string($claims['iss'] ?? null) || rtrim($claims['iss'], '/') !== rtrim($issuer, '/')) {
+            throw $refuse('it comes from another issuer');
+        }
+        $aud = $claims['aud'] ?? null;
+        if (!(is_string($aud) && $aud === $clientId) && !(is_array($aud) && in_array($clientId, $aud, true))) {
+            throw $refuse('it is for another client');
+        }
+        if (!is_int($claims['exp'] ?? null) && !is_float($claims['exp'] ?? null)) {
+            throw $refuse('it has no exp');
+        }
+        if ($now - self::CLOCK_SKEW >= $claims['exp']) {
+            throw $refuse('it has expired');
+        }
+        if ($expectedState !== null && !(is_string($claims['state'] ?? null) && hash_equals($expectedState, $claims['state']))) {
+            throw $refuse('the state does not match');
+        }
+        unset($claims['aud'], $claims['exp'], $claims['iat'], $claims['nbf']);
+
+        return $claims;
+    }
+
+    // ── Client attestation (attest_jwt_client_auth) ──────────────────────
+
+    /**
+     * The two headers of attestation-based client authentication: the attestation JWT
+     * as given and a new proof of possession signed with the instance key (aud = the
+     * issuer). ClientAuth::attestation() sends them for you on the token, PAR,
+     * device, backchannel and introspection calls.
+     *
+     * @param string|null $clientId defaults to the `sub` of the attestation
+     * @return array{OAuth-Client-Attestation: string, OAuth-Client-Attestation-PoP: string}
+     */
+    public function clientAttestationHeaders(string $attestation, SigningKey $instanceKey, ?string $challenge = null, ?string $clientId = null): array
+    {
+        return ClientAttestation::headers($attestation, $instanceKey, $clientId, $this->http->issuer(), $challenge, now: (int) ($this->clock)());
+    }
+
     /**
      * @param array<string, string> $data
      * @param array<string, string> $headers
      * @return array<string, mixed>
      */
-    private function tokenRequest(array $data, array $headers = []): array
+    private function tokenRequest(array $data, array $headers = [], ?DpopProofSigner $dpop = null): array
     {
         // Token endpoints authenticate via the form body or HTTP Basic — never inject the client's default credential.
-        return (array) $this->http->call(Routes::OAUTH_TOKEN, form: $data, headers: $headers, auth: false);
+        return (array) $this->http->call(Routes::OAUTH_TOKEN, form: $data, headers: $headers, auth: false, dpop: $dpop);
+    }
+
+    /**
+     * A form request with client authentication. The authentication is applied for every
+     * attempt, so that a DPoP nonce retry carries a new assertion or attestation proof
+     * (LumoAuth accepts each `jti` once). The form is $before, then the authentication
+     * members, then $after.
+     *
+     * @param array<string, string> $before
+     * @param array<string, string> $after
+     */
+    private function authenticatedCall(string $route, array $before, ClientAuth $auth, ?DpopProofSigner $dpop = null, array $after = []): mixed
+    {
+        $issuer = $this->http->issuer();
+
+        return $this->http->call($route, auth: false, dpop: $dpop, prepare: static function () use ($before, $after, $auth, $issuer): array {
+            $form = $before;
+            $headers = $auth->apply($form, $issuer);
+
+            return [$form + $after, $headers];
+        });
+    }
+
+    /**
+     * @param array<string, string> $form
+     * @param (callable(): bool)|null $cancelled
+     * @return array<string, mixed>
+     */
+    private function pollTokenEndpoint(array $form, ClientAuth $auth, int $interval, ?float $timeout, ?callable $cancelled, ?DpopProofSigner $dpop, string $what): array
+    {
+        $interval = max(1, $interval);
+        $deadline = $timeout === null ? null : ($this->clock)() + $timeout;
+        $label = $what === 'device' ? 'device code' : 'backchannel authentication request';
+        while (true) {
+            if ($deadline !== null && ($this->clock)() + $interval > $deadline) {
+                throw new LumoAuthApprovalTimeoutError(sprintf('Nobody approved the %s before it expired.', $label));
+            }
+            ($this->sleep)((float) $interval);
+            if ($cancelled !== null && $cancelled()) {
+                throw new LumoAuthApprovalTimeoutError(sprintf('Polling for the %s was stopped.', $label));
+            }
+            try {
+                return (array) $this->authenticatedCall(Routes::OAUTH_TOKEN, $form, $auth, $dpop);
+            } catch (LumoAuthApiError $e) {
+                switch ($e->errorCode) {
+                    case 'authorization_pending':
+                        break;
+                    case 'slow_down':
+                        $interval += self::SLOW_DOWN_SECONDS;
+                        break;
+                    case 'access_denied':
+                        throw new LumoAuthApprovalDeniedError(sprintf('The person denied the %s: %s', $label, $e->getMessage()), $e->body);
+                    case 'expired_token':
+                        throw new LumoAuthApprovalTimeoutError(sprintf('The %s expired: %s', $label, $e->getMessage()), $e->body);
+                    default:
+                        throw $e;
+                }
+            }
+        }
+    }
+
+    private function resolveClientAuth(?ClientAuth $clientAuth, ?string $clientId, string $what): ClientAuth
+    {
+        if ($clientAuth !== null) {
+            if ($clientId !== null && $clientId !== $clientAuth->clientId) {
+                throw new LumoAuthValidationError('clientAuth is for another client than clientId.');
+            }
+
+            return $clientAuth;
+        }
+        $id = $clientId ?? $this->clientId;
+        if ($id === null || $id === '') {
+            throw new LumoAuthValidationError(sprintf('%s needs client authentication: pass clientAuth, or create LumoAuth with clientId (and clientSecret for a confidential application).', $what));
+        }
+        if ($id === $this->clientId && $this->clientSecret !== null && $this->clientSecret !== '') {
+            return ClientAuth::secretBasic($id, $this->clientSecret);
+        }
+
+        return ClientAuth::none($id);
+    }
+
+    private function jwks(): JwksCache
+    {
+        return $this->jwks ??= new JwksCache(
+            $this->http->issuer(),
+            fn (string $url): mixed => $this->http->request('GET', $url, auth: false),
+            $this->http->baseUrl() . $this->http->orgPath(''),
+        );
+    }
+
+    /** @param list<string>|string|null $scopes */
+    private static function scopeString(array|string|null $scopes): ?string
+    {
+        if (is_array($scopes)) {
+            $scopes = implode(' ', array_values(array_filter($scopes, static fn ($s): bool => is_string($s) && $s !== '')));
+        }
+        $scopes = $scopes === null ? '' : trim($scopes);
+
+        return $scopes === '' ? null : $scopes;
     }
 }

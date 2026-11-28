@@ -1,6 +1,6 @@
 {
     "name": "lumoauth/lumoauth",
-    "description": "Official LumoAuth PHP SDK — RBAC / ReBAC / ABAC checks, agent identity, JIT permissions, AAuth request signing. Framework integrations: lumoauth/symfony-bundle, lumoauth/laravel.",
+    "description": "Official LumoAuth PHP SDK — RBAC / ReBAC / ABAC checks, agent identity and the agent client, JIT permissions, OAuth flows (device, PAR, CIBA, introspection, dynamic registration, JAR, JARM), private_key_jwt and DPoP, local token verification, AAuth request signing. Framework integrations: lumoauth/symfony-bundle, lumoauth/laravel.",
     "type": "library",
     "license": "MIT",
     "keywords": ["lumoauth", "auth", "oauth", "oidc", "agents", "mcp", "authorization", "zanzibar", "abac"],
@@ -22,7 +22,10 @@
         "nyholm/psr7": "^1.8"
     },
     "suggest": {
-        "ext-sodium": "Required for AAuth request signing (Ed25519)",
+        "ext-openssl": "Required for EC and RSA keys: private_key_jwt client assertions, DPoP proofs, request objects, local verification of access tokens, JIT tokens and JARM responses",
+        "ext-sodium": "Required for AAuth request signing and Ed25519 (EdDSA) keys",
+        "psr/cache": "Psr6KeySetStore: keep the organization's signing keys in a PSR-6 pool between requests",
+        "psr/simple-cache": "Psr16KeySetStore: keep the organization's signing keys in a PSR-16 cache between requests",
         "guzzlehttp/guzzle": "A PSR-18 client + PSR-17 factories the SDK discovers automatically",
         "lumoauth/api-client": "The generated client for the full REST surface, exposed as LumoAuth::api()"
     },

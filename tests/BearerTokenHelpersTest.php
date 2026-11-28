@@ -9,7 +9,11 @@ use Illuminate\Config\Repository;
 use Illuminate\Foundation\Application;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Facade;
+use LumoAuth\Dpop\DpopProofSigner;
 use LumoAuth\Error\LumoAuthAuthenticationError;
+use LumoAuth\Error\LumoAuthTokenError;
+use LumoAuth\Jose\Jws;
+use LumoAuth\Jose\SigningKey;
 use LumoAuth\Laravel\Auth\LumoAuthUser as LaravelUser;
 use LumoAuth\Laravel\LumoAuthServiceProvider;
 use LumoAuth\LumoAuth;
@@ -46,6 +50,28 @@ final class BearerTokenHelpersTest extends TestCase
         $this->fake->queue(200, ['sub' => self::SUB, 'email' => 'maya@example.com']);
     }
 
+    private const ISSUER = 'https://auth.acme.test/orgs/acme-corp/api/v1';
+    private static ?SigningKey $key = null;
+
+    private static function key(): SigningKey
+    {
+        return self::$key ??= SigningKey::generate('RS256', 'acme-corp-rs256-1');
+    }
+
+    /** An access token signed by the organization's key (local verification). @param array<string, mixed> $claims */
+    private static function signed(array $claims, ?SigningKey $key = null): string
+    {
+        return Jws::sign(['typ' => 'at+jwt'], $claims + ['iss' => self::ISSUER, 'sub' => self::SUB, 'exp' => time() + 300, 'scope' => 'documents:read'], $key ?? self::key());
+    }
+
+    /** The discovery document and the key set, as a verifier fetches them once. */
+    private function keys(): void
+    {
+        $this->fake
+            ->queue(200, ['issuer' => self::ISSUER, 'jwks_uri' => self::ISSUER . '/.well-known/jwks.json'])
+            ->queue(200, self::key()->jwks());
+    }
+
     // ── Core ─────────────────────────────────────────────────────────────────
 
     public function testTheCheckAsksUserinfoWithTheToken(): void
@@ -57,22 +83,35 @@ final class BearerTokenHelpersTest extends TestCase
         self::assertStringEndsWith('/orgs/acme-corp/api/v1/oauth/userinfo', (string) $this->fake->last()->getUri());
     }
 
-    public function testTheAudienceMustNameTheApi(): void
+    public function testWithAnAudienceTheTokenIsVerifiedLocally(): void
     {
+        $this->keys();
         $check = new AccessTokenCheck($this->client(), self::API);
-        foreach ([self::API, self::API . '/', ['other', self::API]] as $aud) {
-            $this->userinfo();
-            self::assertSame(self::SUB, $check->check(self::jwt(['sub' => self::SUB, 'aud' => $aud]))['sub']);
+        self::assertTrue($check->verifiesLocally());
+        foreach ([self::API, ['other', self::API]] as $aud) {
+            $claims = $check->check(self::signed(['aud' => $aud]));
+            self::assertSame(self::SUB, $claims['sub']);
+            self::assertSame('documents:read', $claims['scope'], 'the claims are the token\'s');
         }
-        foreach ([self::jwt(['sub' => self::SUB, 'aud' => 'client_spa']), self::jwt(['sub' => self::SUB]), 'opaque-token'] as $token) {
-            $this->userinfo();
+        self::assertCount(2, $this->fake->requests, 'only the discovery document and the keys, no userinfo');
+        $cases = [
+            'another API' => [self::signed(['aud' => 'client_spa']), 'TOKEN_WRONG_AUDIENCE'],
+            'a trailing slash is another resource' => [self::signed(['aud' => self::API . '/']), 'TOKEN_WRONG_AUDIENCE'],
+            'no aud' => [self::signed([]), 'TOKEN_WRONG_AUDIENCE'],
+            'opaque' => ['opaque-token', 'TOKEN_MALFORMED'],
+            'unsigned shape' => [self::jwt(['sub' => self::SUB, 'aud' => self::API]), 'TOKEN_BAD_SIGNATURE'],
+            'another key' => [self::signed(['aud' => self::API], SigningKey::generate('RS256', 'acme-corp-rs256-1')), 'TOKEN_BAD_SIGNATURE'],
+            'expired' => [self::signed(['aud' => self::API, 'exp' => time() - 120]), 'TOKEN_EXPIRED'],
+        ];
+        foreach ($cases as $name => [$token, $code]) {
             try {
                 $check->check($token);
-                self::fail('accepted a token for another API');
-            } catch (LumoAuthAuthenticationError $e) {
-                self::assertSame('invalid_token', $e->errorCode);
+                self::fail("$name was accepted");
+            } catch (LumoAuthTokenError $e) {
+                self::assertSame($code, $e->errorCode, $name);
             }
         }
+        self::assertCount(2, $this->fake->requests, 'nothing more was fetched');
     }
 
     public function testARefusedTokenIsAnAuthenticationError(): void
@@ -163,15 +202,62 @@ final class BearerTokenHelpersTest extends TestCase
         }
     }
 
-    public function testLaravelChecksTheAudienceWhenItIsSet(): void
+    public function testLaravelVerifiesLocallyWhenTheAudienceIsSet(): void
     {
         $app = $this->laravel(self::API);
-        $this->userinfo();
-        self::assertSame(200, $this->dispatch($app, '/api/me', token: self::jwt(['sub' => self::SUB, 'aud' => self::API]))->getStatusCode());
-        $this->userinfo();
-        $response = $this->dispatch($app, '/api/me', token: self::jwt(['sub' => self::SUB, 'aud' => 'https://other.example.com']));
+        $this->keys();
+        self::assertSame(200, $this->dispatch($app, '/api/me', token: self::signed(['aud' => self::API]))->getStatusCode());
+        $response = $this->dispatch($app, '/api/me', token: self::signed(['aud' => 'https://other.example.com']));
         self::assertSame(401, $response->getStatusCode());
         self::assertStringContainsString('error_description="The access token is for another API."', (string) $response->headers->get('WWW-Authenticate'));
+        self::assertCount(2, $this->fake->requests, 'one check per application: the keys are fetched once');
+
+        // A DPoP-bound token: the DPoP scheme and a proof of the request.
+        $dpop = DpopProofSigner::generate();
+        $bound = self::signed(['aud' => self::API, 'cnf' => ['jkt' => $dpop->thumbprint()]]);
+        $request = static fn (?string $proof, string $scheme = 'DPoP'): Request => Request::create('http://localhost/api/me', 'GET', server: array_filter([
+            'HTTP_AUTHORIZATION' => $scheme . ' ' . $bound,
+            'HTTP_DPOP' => $proof,
+        ]));
+        $ok = $request($dpop->createProof('GET', 'http://localhost/api/me', $bound));
+        $app->instance('request', $ok);
+        self::assertSame(200, $app->make('router')->dispatch($ok)->getStatusCode());
+        foreach (['no proof' => $request(null), 'Bearer scheme' => $request($dpop->createProof('GET', 'http://localhost/api/me', $bound), 'Bearer')] as $name => $refused) {
+            $app->instance('request', $refused);
+            $response = $app->make('router')->dispatch($refused);
+            self::assertSame(401, $response->getStatusCode(), $name);
+            self::assertStringStartsWith('DPoP realm="api", error="invalid_token"', (string) $response->headers->get('WWW-Authenticate'), $name);
+        }
+    }
+
+    public function testLaravelKeepsTheKeysInItsCache(): void
+    {
+        $cache = new \Illuminate\Cache\Repository(new \Illuminate\Cache\ArrayStore());
+        $manager = new class ($cache) {
+            public function __construct(private readonly \Illuminate\Cache\Repository $cache)
+            {
+            }
+
+            public function store(): \Illuminate\Cache\Repository
+            {
+                return $this->cache;
+            }
+        };
+        $this->keys();
+        foreach ([1, 2] as $request) {
+            $app = $this->laravel(self::API);
+            $app->instance('cache', $manager);
+            self::assertSame(200, $this->dispatch($app, '/api/me', token: self::signed(['aud' => self::API]))->getStatusCode(), "request $request");
+        }
+        self::assertCount(2, $this->fake->requests, 'the second application read the keys from the cache');
+    }
+
+    public function testLaravelAnswers503WhenTheKeysCannotBeRead(): void
+    {
+        $this->fake->fail(new FakeTransportException('connection refused'))->fail(new FakeTransportException('connection refused'));
+        $response = $this->dispatch($this->laravel(self::API), '/api/me', token: self::signed(['aud' => self::API]));
+        self::assertSame(503, $response->getStatusCode());
+        self::assertSame('temporarily_unavailable', json_decode((string) $response->getContent(), true)['error']);
     }
 
     public function testLaravelUnreachableLumoAuthAnswers503(): void
@@ -199,17 +285,76 @@ final class BearerTokenHelpersTest extends TestCase
 
     // ── Symfony ──────────────────────────────────────────────────────────────
 
-    public function testSymfonyHandlerChecksTheAudience(): void
+    public function testSymfonyHandlerVerifiesLocallyWithAnAudience(): void
     {
-        $handler = new LumoAuthAccessTokenHandler($this->client(), 'sub', self::API);
-        $this->userinfo();
-        $badge = $handler->getUserBadgeFrom(self::jwt(['sub' => self::SUB, 'aud' => self::API]));
+        $stack = new \Symfony\Component\HttpFoundation\RequestStack();
+        $handler = new LumoAuthAccessTokenHandler($this->client(), 'sub', self::API, $stack);
+        $this->keys();
+        $badge = $handler->getUserBadgeFrom(self::signed(['aud' => self::API]));
         self::assertSame(self::SUB, $badge->getUserIdentifier());
-        self::assertSame('maya@example.com', $badge->getAttributes()['email']);
+        self::assertSame('documents:read', $badge->getAttributes()['scope']);
 
-        $this->userinfo();
+        // A DPoP-bound token is checked against the proof of the current request.
+        $dpop = DpopProofSigner::generate();
+        $bound = self::signed(['aud' => self::API, 'cnf' => ['jkt' => $dpop->thumbprint()]]);
+        $stack->push(SymfonyRequest::create('https://api.example.com/orders', 'POST', server: ['HTTP_AUTHORIZATION' => 'DPoP ' . $bound, 'HTTP_DPOP' => $dpop->createProof('POST', 'https://api.example.com/orders', $bound)]));
+        self::assertSame(self::SUB, $handler->getUserBadgeFrom($bound)->getUserIdentifier());
+        $stack->push(SymfonyRequest::create('https://api.example.com/orders', 'POST', server: ['HTTP_AUTHORIZATION' => 'DPoP ' . $bound]));
+        try {
+            $handler->getUserBadgeFrom($bound);
+            self::fail('a bound token without a proof was accepted');
+        } catch (BadCredentialsException $e) {
+            self::assertSame('The DPoP proof of the request is missing or not valid.', $e->getMessage());
+        }
+
         $this->expectException(BadCredentialsException::class);
-        $handler->getUserBadgeFrom(self::jwt(['sub' => self::SUB, 'aud' => 'client_spa']));
+        $this->expectExceptionMessage('The access token is for another API.');
+        $handler->getUserBadgeFrom(self::signed(['aud' => 'client_spa']));
+    }
+
+    public function testSymfonyBundleKeepsTheKeysInCacheApp(): void
+    {
+        $pool = new \LumoAuth\Tests\Support\ArrayCachePool();
+        $handler = function (bool $withCache) use ($pool): LumoAuthAccessTokenHandler {
+            $container = new \Symfony\Component\DependencyInjection\ContainerBuilder();
+            foreach (['kernel.environment' => 'test', 'kernel.debug' => false, 'kernel.build_dir' => sys_get_temp_dir(), 'kernel.project_dir' => sys_get_temp_dir()] as $name => $value) {
+                $container->setParameter($name, $value);
+            }
+            $container->register('test.psr18')->setSynthetic(true)->setPublic(true);
+            if ($withCache) {
+                $container->register('cache.app')->setSynthetic(true)->setPublic(true);
+            }
+            $bundle = new \LumoAuth\Symfony\LumoAuthBundle();
+            $bundle->build($container);
+            $bundle->getContainerExtension()->load([['http_client' => 'test.psr18', 'url' => 'https://auth.acme.test', 'org_id' => 'acme-corp', 'audience' => self::API]], $container);
+            $container->getDefinition(LumoAuthAccessTokenHandler::class)->setPublic(true);
+            $container->compile(true);
+            $container->set('test.psr18', $this->fake);
+            if ($withCache) {
+                $container->set('cache.app', $pool);
+            }
+
+            return $container->get(LumoAuthAccessTokenHandler::class);
+        };
+        $this->keys();
+        self::assertSame(self::SUB, $handler(true)->getUserBadgeFrom(self::signed(['aud' => self::API]))->getUserIdentifier());
+        self::assertSame(self::SUB, $handler(true)->getUserBadgeFrom(self::signed(['aud' => self::API]))->getUserIdentifier());
+        self::assertCount(2, $this->fake->requests, 'the second container read the keys from cache.app');
+        self::assertCount(1, $pool->values);
+
+        // Without cache.app the container still compiles; each handler fetches the keys.
+        $this->keys();
+        self::assertSame(self::SUB, $handler(false)->getUserBadgeFrom(self::signed(['aud' => self::API]))->getUserIdentifier());
+        self::assertCount(4, $this->fake->requests);
+    }
+
+    public function testSymfonyHandlerWithoutAnAudienceAsksUserinfo(): void
+    {
+        $handler = new LumoAuthAccessTokenHandler($this->client(), 'sub');
+        $this->userinfo();
+        $badge = $handler->getUserBadgeFrom('opaque-token');
+        self::assertSame('maya@example.com', $badge->getAttributes()['email']);
+        self::assertStringEndsWith('/oauth/userinfo', (string) $this->fake->last()->getUri());
     }
 
     public function testSymfonyUserProviderBuildsATokenUser(): void

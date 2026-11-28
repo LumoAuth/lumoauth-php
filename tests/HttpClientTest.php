@@ -206,14 +206,21 @@ final class HttpClientTest extends TestCase
         }
     }
 
-    public function testBudgetCodeOnAnotherStatusIsNotTheBudgetError(): void
+    public function testBudgetCodeOnAnotherStatusIsStillTheBudgetError(): void
     {
-        $this->fake->queue(403, ['error' => 'budget_exceeded']);
-        try {
-            $this->client()->http()->call(Routes::PERMISSIONS_LIST);
-            self::fail('expected a 403');
-        } catch (LumoAuthPermissionDeniedError $e) {
-            self::assertNotInstanceOf(LumoAuthBudgetExceededError::class, $e);
+        // body_code_map applies whatever the status (LumoAuth itself sends 429).
+        foreach ([400, 403] as $status) {
+            $this->fake->queue($status, ['error' => 'budget_exceeded', 'error_description' => 'Agent budget exceeded'], ['Retry-After' => '30']);
+            try {
+                $this->client()->http()->call(Routes::PERMISSIONS_LIST);
+                self::fail('expected the budget error');
+            } catch (LumoAuthBudgetExceededError $e) {
+                self::assertInstanceOf(LumoAuthRateLimitError::class, $e);
+                self::assertSame($status, $e->statusCode, 'the status stays what LumoAuth sent');
+                self::assertSame('budget_exceeded', $e->errorCode);
+                self::assertSame(30.0, $e->retryAfter);
+                self::assertSame('Agent budget exceeded', $e->getMessage());
+            }
         }
     }
 

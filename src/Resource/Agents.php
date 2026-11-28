@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LumoAuth\Resource;
 
+use LumoAuth\Dpop\DpopProofSigner;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
 use LumoAuth\Routes;
@@ -20,16 +21,21 @@ final class Agents
      * `requestMethod` and `requestPath` always describe the request LumoAuth received;
      * values you pass under those names are kept under `pep` (the same rule as ABAC).
      *
+     * $traceparent (W3C Trace Context, `00-<trace id>-<span id>-<flags>`) is sent as the
+     * `traceparent` header, so the decision's audit entries carry the trace ID of your
+     * span. LumoAuth checks the value and keeps only the trace ID.
+     *
      * @param array<string, mixed>|null $context @return array<string, mixed> `allowed`, `action`, `reason`, `audit_id`, …
      */
-    public function ask(string $action, ?array $context = null): array
+    public function ask(string $action, ?array $context = null, ?string $traceparent = null): array
     {
         $body = ['action' => $action];
         if ($context) {
             $body['context'] = $context;
         }
+        $headers = $traceparent !== null && $traceparent !== '' ? ['traceparent' => $traceparent] : [];
 
-        return (array) $this->http->call(Routes::AGENTS_ASK, json: $body);
+        return (array) $this->http->call(Routes::AGENTS_ASK, json: $body, headers: $headers);
     }
 
     /**
@@ -60,9 +66,60 @@ final class Agents
     }
 
     /** @param array<string, mixed>|null $context */
-    public function isAllowed(string $action, ?array $context = null): bool
+    public function isAllowed(string $action, ?array $context = null, ?string $traceparent = null): bool
     {
-        return (bool) ($this->ask($action, $context)['allowed'] ?? false);
+        return (bool) ($this->ask($action, $context, $traceparent)['allowed'] ?? false);
+    }
+
+    /**
+     * Token vault: the outbound connections (Google, GitHub, Slack, …) that this agent may
+     * use, with their grant status. No secret is in the answer. Agent credentials only.
+     *
+     * @return list<array<string, mixed>> `connection_id`, `name`, `provider`, `provider_label`, `grant_mode`,
+     *         `scopes`, `user_delegated`, `machine_grant_status`, `linked_users`
+     */
+    public function listConnections(): array
+    {
+        $answer = $this->http->call(Routes::AGENTS_LIST_CONNECTIONS);
+        foreach (['connections', 'data'] as $key) {
+            if (is_array($answer) && is_array($answer[$key] ?? null)) {
+                return array_values($answer[$key]);
+            }
+        }
+
+        return [];
+    }
+
+    /**
+     * Token vault: a live access token of the third-party service behind a connection,
+     * refreshed by LumoAuth when needed. For a connection that people link their own
+     * account to, name the person with $userId (their LumoAuth user ID or e-mail
+     * address): LumoAuth answers only when that person allowed this agent on their grant
+     * and the agent may act for users. Use the token at once and never log it; ask
+     * again when it expires.
+     *
+     * @return array{access_token: string, token_type: string, expires_at: ?string, scopes: list<string>}
+     *
+     * @throws \LumoAuth\Error\LumoAuthNotFoundError `grant_not_found` (nobody linked an account, or the person is unknown),
+     *         `connection_not_found`
+     * @throws \LumoAuth\Error\LumoAuthPermissionDeniedError `agent_not_allowed`, `delegation_not_allowed`,
+     *         `delegation_not_permitted`, `connection_disabled`, `insufficient_scope` (a narrowed token)
+     * @throws \LumoAuth\Error\LumoAuthApiError 409 `grant_revoked`, `grant_expired`, `refresh_failed`
+     */
+    public function getConnectionToken(string $connectionId, ?string $userId = null): array
+    {
+        if (trim($connectionId) === '') {
+            throw new LumoAuthValidationError('connectionId is required.');
+        }
+        [$method, $path] = $this->http->route(Routes::AGENTS_GET_CONNECTION_TOKEN, ['connectionId' => $connectionId]);
+        $body = json_encode($userId !== null && $userId !== '' ? ['user_id' => $userId] : new \stdClass(), JSON_THROW_ON_ERROR);
+        $answer = $this->http->request($method, $path, headers: ['Content-Type' => 'application/json'], rawBody: $body);
+        if (!is_array($answer) || !is_string($answer['access_token'] ?? null)) {
+            throw new LumoAuthValidationError('Unexpected token vault response: no access_token.');
+        }
+
+        /** @var array{access_token: string, token_type: string, expires_at: ?string, scopes: list<string>} */
+        return $answer;
     }
 
     /**
@@ -107,7 +164,9 @@ final class Agents
      * OIDC token once, so fetch a new one for every call.
      *
      * $scopes asks for fewer values than the agent's capabilities; each must be
-     * covered by a capability, or LumoAuth answers 400 `invalid_scope`.
+     * covered by a capability, or LumoAuth answers 400 `invalid_scope`. $dpop sends a
+     * DPoP proof (one retry for a server nonce), and LumoAuth then binds the token to
+     * that key (`token_type: DPoP`).
      *
      * @param list<string>|null $scopes
      * @return array<string, mixed> `access_token`, `token_type`, `expires_in`, `scope`
@@ -118,7 +177,7 @@ final class Agents
      *         unknown agent, an inactive agent and a token that failed verification)
      * @throws \LumoAuth\Error\LumoAuthBudgetExceededError 429 `budget_exceeded`
      */
-    public function attest(string $agentId, string $attestationToken, ?array $scopes = null): array
+    public function attest(string $agentId, string $attestationToken, ?array $scopes = null, ?DpopProofSigner $dpop = null): array
     {
         if (trim($agentId) === '') {
             throw new LumoAuthValidationError('agentId is required.');
@@ -131,7 +190,7 @@ final class Agents
         if ($values !== []) {
             $body['scope'] = implode(' ', $values);
         }
-        $answer = $this->http->call(Routes::AGENTS_ATTEST, ['agentId' => $agentId], json: $body, auth: false);
+        $answer = $this->http->call(Routes::AGENTS_ATTEST, ['agentId' => $agentId], json: $body, auth: false, dpop: $dpop);
         if (!is_array($answer) || !is_string($answer['access_token'] ?? null)) {
             throw new LumoAuthValidationError('Unexpected attestation response: no access_token.');
         }

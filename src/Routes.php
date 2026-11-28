@@ -38,6 +38,8 @@ final class Routes
     public const AGENTS_REPORT_USAGE = 'agents.reportUsage';
     public const AGENTS_REGISTER = 'agents.register';
     public const AGENTS_ATTEST = 'agents.attest';
+    public const AGENTS_LIST_CONNECTIONS = 'agents.listConnections';
+    public const AGENTS_GET_CONNECTION_TOKEN = 'agents.getConnectionToken';
     // ── approvals: Push approval for actions
     public const APPROVALS_CREATE = 'approvals.create';
     public const APPROVALS_STATUS = 'approvals.status';
@@ -48,6 +50,12 @@ final class Routes
     public const OAUTH_REVOKE = 'oauth.revoke';
     public const OAUTH_TOKEN = 'oauth.token';
     public const OAUTH_USERINFO = 'oauth.userinfo';
+    public const OAUTH_DEVICE_AUTHORIZATION = 'oauth.deviceAuthorization';
+    public const OAUTH_PAR = 'oauth.par';
+    public const OAUTH_BACKCHANNEL_AUTHORIZE = 'oauth.backchannelAuthorize';
+    public const OAUTH_INTROSPECT = 'oauth.introspect';
+    public const OAUTH_REGISTER_CLIENT = 'oauth.registerClient';
+    public const OAUTH_GET_CLIENT_CONFIGURATION = 'oauth.getClientConfiguration';
     // ── jit: Just-in-time permissions: tasks, requests, short-lived tokens
     public const JIT_COMPLETE_TASK = 'jit.completeTask';
     public const JIT_CREATE_TASK = 'jit.createTask';
@@ -97,6 +105,8 @@ final class Routes
         'agents.reportUsage' => ['POST', '/orgs/{orgId}/api/v1/agents/me/usage'],
         'agents.register' => ['POST', '/orgs/{orgId}/api/v1/agents/register'],
         'agents.attest' => ['POST', '/orgs/{orgId}/api/v1/agents/{agentId}/attest'],
+        'agents.listConnections' => ['GET', '/orgs/{orgId}/api/v1/agents/me/connections'],
+        'agents.getConnectionToken' => ['POST', '/orgs/{orgId}/api/v1/agents/me/connections/{connectionId}/token'],
         'approvals.create' => ['POST', '/orgs/{orgId}/api/v1/agents/me/approvals'],
         'approvals.status' => ['GET', '/orgs/{orgId}/api/v1/agents/me/approvals/{token}/status'],
         'oauth.authorize' => ['GET', '/orgs/{orgId}/api/v1/oauth/authorize'],
@@ -105,6 +115,12 @@ final class Routes
         'oauth.revoke' => ['POST', '/orgs/{orgId}/api/v1/oauth/revoke'],
         'oauth.token' => ['POST', '/orgs/{orgId}/api/v1/oauth/token'],
         'oauth.userinfo' => ['GET', '/orgs/{orgId}/api/v1/oauth/userinfo'],
+        'oauth.deviceAuthorization' => ['POST', '/orgs/{orgId}/api/v1/oauth/device_authorization'],
+        'oauth.par' => ['POST', '/orgs/{orgId}/api/v1/oauth/par'],
+        'oauth.backchannelAuthorize' => ['POST', '/orgs/{orgId}/api/v1/oauth/bc-authorize'],
+        'oauth.introspect' => ['POST', '/orgs/{orgId}/api/v1/oauth/introspect'],
+        'oauth.registerClient' => ['POST', '/orgs/{orgId}/api/v1/connect/register'],
+        'oauth.getClientConfiguration' => ['GET', '/orgs/{orgId}/api/v1/connect/register/{clientId}'],
         'jit.completeTask' => ['POST', '/orgs/{orgId}/api/v1/jit/task/{taskId}/complete'],
         'jit.createTask' => ['POST', '/orgs/{orgId}/api/v1/jit/task'],
         'jit.evaluateTask' => ['POST', '/orgs/{orgId}/api/v1/jit/task/{taskId}/evaluate'],

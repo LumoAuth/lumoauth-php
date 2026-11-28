@@ -53,6 +53,30 @@ final class ErrorsTest extends TestCase
         }
     }
 
+    public function testBodyCodesKeepTheirClassWhateverTheStatus(): void
+    {
+        if (ContractFiles::dir() === null) {
+            self::markTestSkipped('sdk-contract not found (set LUMO_SDK_CONTRACT)');
+        }
+        $spec = ContractFiles::load('errors.json');
+        $codes = $spec['body_code_map'];
+        self::assertArrayHasKey('invalid_client', $codes);
+        foreach ($codes as $bodyCode => $name) {
+            foreach ([400, 401, 403, 429] as $status) {
+                $this->fake->queue($status, ['error' => $bodyCode, 'error_description' => 'refused']);
+                try {
+                    $this->client()->http()->call(\LumoAuth\Routes::OAUTH_TOKEN, form: ['grant_type' => 'client_credentials'], auth: false);
+                    self::fail("expected $name");
+                } catch (LumoAuthApiError $e) {
+                    self::assertInstanceOf('LumoAuth\\Error\\' . $name, $e, "$bodyCode on $status");
+                    self::assertSame($bodyCode, $e->errorCode);
+                    self::assertSame($status, $e->statusCode, 'the status stays what LumoAuth answered');
+                    self::assertSame('refused', $e->getMessage());
+                }
+            }
+        }
+    }
+
     public function testBudgetErrorKeepsItsPositionalBudgetArgument(): void
     {
         $e = new \LumoAuth\Error\LumoAuthBudgetExceededError('spent', ['max_tokens_per_day' => 10]);

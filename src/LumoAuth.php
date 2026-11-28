@@ -41,8 +41,11 @@ use Psr\Http\Message\StreamFactoryInterface;
  * that domain, no path carries `/orgs/{orgId}`, and orgId is not needed. The
  * custom domain wins over baseUrl.
  *
- * The client ID and the client secret are used only by the `poppy` namespace,
- * which authenticates with HTTP Basic as a confidential application.
+ * The client ID and the client secret are the application's: the `poppy` namespace
+ * authenticates with them (HTTP Basic), and so do the `auth` calls that need client
+ * authentication when they get no ClientAuth (device authorization, pushed
+ * authorization requests, CIBA, introspection). The API key is never sent to an
+ * OAuth endpoint.
  *
  * Transport is PSR-18: pass your own client and PSR-17 factories, or let
  * php-http/discovery find them (Guzzle, Symfony HttpClient, …).
@@ -74,8 +77,8 @@ final class LumoAuth
 
     /**
      * @param (callable(): ?string)|null $tokenProvider zero-argument callable returning a bearer token; when it yields one it wins over $apiKey
-     * @param string|null $clientId     client ID of a confidential application, for the `poppy` namespace
-     * @param string|null $clientSecret its client secret
+     * @param string|null $clientId     client ID of the application, for the `poppy` namespace and the client-authenticated `auth` calls
+     * @param string|null $clientSecret its client secret (none for a public application)
      * @param string|null $customDomain the organization's own domain, as a host name or an https:// origin
      *
      * @throws LumoAuthConfigError when $customDomain has a path, a query, a fragment or credentials, or another scheme
@@ -109,8 +112,10 @@ final class LumoAuth
         );
         $this->customDomain = $this->http->customDomain();
         $this->baseUrl = $this->http->baseUrl();
+        $clientId = $clientId ?: self::env('LUMOAUTH_CLIENT_ID');
+        $clientSecret = $clientSecret ?: self::env('LUMOAUTH_CLIENT_SECRET');
 
-        $this->auth = new Auth($this->http);
+        $this->auth = new Auth($this->http, $clientId, $clientSecret);
         $this->permissions = new Permissions($this->http);
         $this->zanzibar = new Zanzibar($this->http);
         $this->abac = new Abac($this->http);
@@ -118,11 +123,7 @@ final class LumoAuth
         $this->approvals = new Approvals($this->http);
         $this->jit = new Jit($this->http);
         $this->mcp = new Mcp($this->http);
-        $this->poppy = new Poppy(
-            $this->http,
-            $clientId ?: self::env('LUMOAUTH_CLIENT_ID'),
-            $clientSecret ?: self::env('LUMOAUTH_CLIENT_SECRET'),
-        );
+        $this->poppy = new Poppy($this->http, $clientId, $clientSecret);
         $this->delegation = new Delegation($this->http);
     }
 

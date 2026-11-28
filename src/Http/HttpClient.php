@@ -6,6 +6,7 @@ namespace LumoAuth\Http;
 
 use Http\Discovery\Psr17FactoryDiscovery;
 use Http\Discovery\Psr18ClientDiscovery;
+use LumoAuth\Dpop\DpopProofSigner;
 use LumoAuth\Error\LumoAuthApiError;
 use LumoAuth\Error\LumoAuthAuthenticationError;
 use LumoAuth\Error\LumoAuthBudgetExceededError;
@@ -29,9 +30,13 @@ use Psr\Http\Message\StreamFactoryInterface;
  *   Explicit `Authorization` / `X-API-Key` headers passed per request win.
  * - Maps error statuses to the typed errors in LumoAuth\Error, reading
  *   `error_description` / `message` / `detail` / `error` and `code` from JSON
- *   bodies (sdk-contract/errors.json). A 429 with the body code
- *   `budget_exceeded` throws LumoAuthBudgetExceededError, which is a
- *   LumoAuthRateLimitError (`body_code_map`).
+ *   bodies (sdk-contract/errors.json). The body code `budget_exceeded`
+ *   throws LumoAuthBudgetExceededError, which is a LumoAuthRateLimitError
+ *   (`body_code_map`; LumoAuth sends it with 429). The OAuth codes `invalid_client`
+ *   (LumoAuthAuthenticationError), `unauthorized_client` and `access_denied`
+ *   (LumoAuthPermissionDeniedError) pick the class whatever the status, so a
+ *   400 and a 401 / 403 of the same refusal are caught the same way.
+ * - Sends a DPoP proof when asked, and retries once on `use_dpop_nonce`.
  * - Wraps transport exceptions in LumoAuthNetworkError.
  * - Returns decoded JSON (array|scalar) or null for 204 / empty bodies.
  * - Holds the one address rule of the SDK ({@see self::route()}): on the platform
@@ -48,6 +53,19 @@ final class HttpClient
         429 => LumoAuthRateLimitError::class,
     ];
 
+    /**
+     * Body codes that pick the class whatever the status (sdk-contract/errors.json,
+     * `body_code_map`). `$statusCode` stays the status that LumoAuth sent.
+     *
+     * @var array<string, class-string<LumoAuthApiError>>
+     */
+    private const BODY_CODE_ERRORS = [
+        'budget_exceeded' => LumoAuthBudgetExceededError::class,
+        'invalid_client' => LumoAuthAuthenticationError::class,
+        'unauthorized_client' => LumoAuthPermissionDeniedError::class,
+        'access_denied' => LumoAuthPermissionDeniedError::class,
+    ];
+
     /** The path segment that names the organization on the platform host. A custom domain has none. */
     private const ORG_SEGMENT = '/orgs/{orgId}';
 
@@ -58,6 +76,7 @@ final class HttpClient
     private readonly StreamFactoryInterface $streamFactory;
     /** @var (\Closure(): ?string)|null */
     private readonly ?\Closure $tokenProvider;
+    private ?DpopProofSigner $dpop = null;
 
     /**
      * @param (callable(): ?string)|null $tokenProvider
@@ -215,11 +234,11 @@ final class HttpClient
      * @param array<string, string|int|null> $query
      * @param array<string, string> $headers
      */
-    public function call(string $route, array $pathParams = [], ?array $json = null, ?array $form = null, array $query = [], array $headers = [], bool $auth = true): mixed
+    public function call(string $route, array $pathParams = [], ?array $json = null, ?array $form = null, array $query = [], array $headers = [], bool $auth = true, ?DpopProofSigner $dpop = null, ?\Closure $prepare = null): mixed
     {
         [$method, $path] = $this->route($route, $pathParams);
 
-        return $this->request($method, $path, $json, $form, $query, $headers, $auth);
+        return $this->request($method, $path, $json, $form, $query, $headers, $auth, dpop: $dpop, prepare: $prepare);
     }
 
     /**
@@ -262,8 +281,14 @@ final class HttpClient
      * @param array<string, string|int|null> $query
      * @param array<string, string> $headers
      * @param string|null $rawBody pre-encoded body (wins over $json/$form); used by AAuth where the signed bytes must be sent verbatim
+     * @param DpopProofSigner|null $dpop adds a DPoP proof without a token (the token endpoint, the attestation
+     *                                   endpoint). A bearer token of the client carries a proof when useDpop() set a signer.
+     *                                   An answer that asks for a DPoP nonce (`use_dpop_nonce`) is retried once with it.
+     * @param (\Closure(): array{0: array<string, string>, 1: array<string, string>})|null $prepare builds the form body
+     *                                   and its extra headers for every attempt (wins over $form), so that a single-use
+     *                                   client assertion is signed again for the retry
      */
-    public function request(string $method, string $pathOrUrl, ?array $json = null, ?array $form = null, array $query = [], array $headers = [], bool $auth = true, bool $raw = false, ?string $rawBody = null): mixed
+    public function request(string $method, string $pathOrUrl, ?array $json = null, ?array $form = null, array $query = [], array $headers = [], bool $auth = true, bool $raw = false, ?string $rawBody = null, ?DpopProofSigner $dpop = null, ?\Closure $prepare = null): mixed
     {
         $url = preg_match('#^https?://#i', $pathOrUrl) === 1 ? $pathOrUrl : $this->baseUrl . $this->withoutOwnOrgSegment($pathOrUrl);
         $query = array_filter($query, static fn ($v) => $v !== null);
@@ -271,42 +296,92 @@ final class HttpClient
             $url .= (str_contains($url, '?') ? '&' : '?') . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
         }
 
-        $request = $this->requestFactory->createRequest(strtoupper($method), $url);
         $normalized = [];
         foreach ($headers as $name => $value) {
             $normalized[strtolower($name)] = $value;
-            $request = $request->withHeader($name, $value);
         }
+        $signer = $dpop;
+        $proofToken = null;
         if ($auth && !isset($normalized['authorization']) && !isset($normalized['x-api-key'])) {
             $token = $this->currentToken();
-            if ($token !== null) {
-                $request = $request->withHeader('Authorization', 'Bearer ' . $token);
+            if ($token !== null && $this->dpop !== null) {
+                // A DPoP-bound token travels with the DPoP scheme and a proof that names it.
+                $signer = $this->dpop;
+                $proofToken = $token;
+                $headers['Authorization'] = DpopProofSigner::SCHEME . ' ' . $token;
+            } elseif ($token !== null) {
+                $headers['Authorization'] = 'Bearer ' . $token;
             } elseif ($this->apiKey !== null && $this->apiKey !== '') {
                 // The server accepts API keys via X-API-Key, leaving Authorization free for bearer tokens.
-                $request = $request->withHeader('X-API-Key', $this->apiKey);
+                $headers['X-API-Key'] = $this->apiKey;
             }
         }
         if (!isset($normalized['accept'])) {
-            $request = $request->withHeader('Accept', 'application/json');
+            $headers['Accept'] = 'application/json';
         }
-
+        $body = null;
         if ($rawBody !== null) {
-            $request = $request->withBody($this->streamFactory->createStream($rawBody));
+            $body = $rawBody;
         } elseif ($json !== null) {
-            $request = $request->withHeader('Content-Type', 'application/json')
-                ->withBody($this->streamFactory->createStream(json_encode($json, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)));
+            $headers['Content-Type'] = 'application/json';
+            $body = json_encode($json, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
         } elseif ($form !== null) {
-            $request = $request->withHeader('Content-Type', 'application/x-www-form-urlencoded')
-                ->withBody($this->streamFactory->createStream(http_build_query($form, '', '&', PHP_QUERY_RFC3986)));
+            $headers['Content-Type'] = 'application/x-www-form-urlencoded';
+            $body = http_build_query($form, '', '&', PHP_QUERY_RFC3986);
         }
+        $addProof = $signer !== null && !isset($normalized['dpop']);
 
-        try {
-            $response = $this->client->sendRequest($request);
-        } catch (ClientExceptionInterface $e) {
-            throw new LumoAuthNetworkError(sprintf('Request to %s failed: %s', $url, $e->getMessage()), $e);
+        for ($attempt = 0; ; $attempt++) {
+            $request = $this->requestFactory->createRequest(strtoupper($method), $url);
+            $sendHeaders = $headers;
+            if ($prepare !== null) {
+                // Client authentication that is single-use (an assertion, an attestation
+                // proof) is made again for the retry.
+                [$preparedForm, $preparedHeaders] = $prepare();
+                $sendHeaders = $preparedHeaders + $sendHeaders;
+                $sendHeaders['Content-Type'] = 'application/x-www-form-urlencoded';
+                $body = http_build_query($preparedForm, '', '&', PHP_QUERY_RFC3986);
+            }
+            foreach ($sendHeaders as $name => $value) {
+                $request = $request->withHeader($name, $value);
+            }
+            if ($addProof) {
+                $request = $request->withHeader('DPoP', $signer->createProof($method, $url, $proofToken));
+            }
+            if ($body !== null) {
+                $request = $request->withBody($this->streamFactory->createStream($body));
+            }
+            try {
+                $response = $this->client->sendRequest($request);
+            } catch (ClientExceptionInterface $e) {
+                throw new LumoAuthNetworkError(sprintf('Request to %s failed: %s', $url, $e->getMessage()), $e);
+            }
+            if (!$addProof) {
+                break;
+            }
+            $signer->observeResponse($url, $response);
+            if ($attempt === 1 || !DpopProofSigner::wantsNewNonce($response)) {
+                break;
+            }
         }
 
         return $raw ? $response : $this->handle($response);
+    }
+
+    /**
+     * Bind the client's bearer tokens to a DPoP key: every request that sends the token
+     * from the token provider then uses `Authorization: DPoP …` with a proof. Null turns
+     * it off. LumoAuthAgent sets it when LumoAuth issued a DPoP-bound token.
+     */
+    public function useDpop(?DpopProofSigner $signer): void
+    {
+        $this->dpop = $signer;
+    }
+
+    /** The signer that binds the bearer tokens, or null. */
+    public function dpop(): ?DpopProofSigner
+    {
+        return $this->dpop;
     }
 
     public function handle(ResponseInterface $response): mixed
@@ -320,12 +395,17 @@ final class HttpClient
             return $body;
         }
         [$message, $code] = self::extractError($status, $body);
-        $class = self::STATUS_ERRORS[$status] ?? null;
+        // body_code_map of sdk-contract/errors.json: the class follows the body code
+        // whatever the status (RFC 6749 section 5.2: invalid_client is 401 or 400,
+        // unauthorized_client and access_denied are 400 at the token endpoint and 403
+        // elsewhere; LumoAuth sends budget_exceeded with 429).
+        $class = self::BODY_CODE_ERRORS[$code ?? ''] ?? self::STATUS_ERRORS[$status] ?? null;
+        if ($class === LumoAuthBudgetExceededError::class) {
+            $seconds = self::retryAfterSeconds($response->getHeaderLine('Retry-After'));
+            throw new LumoAuthBudgetExceededError($message, retryAfter: $seconds, body: $body, errorCode: (string) $code, statusCode: $status);
+        }
         if ($class === LumoAuthRateLimitError::class) {
             $seconds = self::retryAfterSeconds($response->getHeaderLine('Retry-After'));
-            if ($code === 'budget_exceeded') {
-                throw new LumoAuthBudgetExceededError($message, retryAfter: $seconds, body: $body, errorCode: $code);
-            }
             throw new LumoAuthRateLimitError($message, $code ?? 'RATE_LIMITED', $status, $body, $seconds);
         }
         if ($class !== null) {

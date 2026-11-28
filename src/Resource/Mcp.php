@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LumoAuth\Resource;
 
+use LumoAuth\Dpop\DpopProofSigner;
 use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
@@ -42,13 +43,32 @@ final class Mcp
      */
     public function getToken(string $serverId, ?string $subjectToken = null): string
     {
+        return (string) $this->exchange($serverId, $subjectToken)['access_token'];
+    }
+
+    /**
+     * Like getToken(), but returns the whole token response (`access_token`,
+     * `token_type`, `expires_in`, `scope`). With $dpop the exchange carries a DPoP proof,
+     * and LumoAuth answers `token_type: DPoP`: send that token with
+     * `$dpop->headers($method, $url, $token)` to the MCP server.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws LumoAuthValidationError for a $serverId that is not an absolute URL, and for an answer without a token
+     */
+    public function exchange(string $serverId, ?string $subjectToken = null, ?DpopProofSigner $dpop = null): array
+    {
         self::assertResourceUrl($serverId);
         $token = $subjectToken ?: $this->http->currentToken();
         if ($token === null) {
             throw new LumoAuthConfigError('MCP token exchange needs a subject token — authenticate first or pass subjectToken explicitly.');
         }
+        $answer = $this->auth->tokenExchange($token, audience: $serverId, resource: $serverId, dpop: $dpop);
+        if (!is_string($answer['access_token'] ?? null) || $answer['access_token'] === '') {
+            throw new LumoAuthValidationError('Unexpected token exchange response: no access_token.');
+        }
 
-        return (string) ($this->auth->tokenExchange($token, audience: $serverId, resource: $serverId)['access_token'] ?? '');
+        return $answer;
     }
 
     /**
