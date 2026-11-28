@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LumoAuth\Resource;
 
+use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
 use LumoAuth\Routes;
 
@@ -94,12 +95,22 @@ final class Auth
         return $this->tokenRequest($data);
     }
 
-    /** @param list<string>|null $scopes @return array<string, mixed> */
-    public function clientCredentials(string $clientId, string $clientSecret, ?array $scopes = null): array
+    /**
+     * Client credentials grant (machine to machine). $resource (RFC 8707, the absolute
+     * URL of one API) becomes the token's `aud`; without it `aud` is the client ID. When
+     * the application lists audience URIs, $resource must be one of them or start with
+     * one (otherwise `invalid_target`).
+     *
+     * @param list<string>|null $scopes @return array<string, mixed>
+     */
+    public function clientCredentials(string $clientId, string $clientSecret, ?array $scopes = null, ?string $resource = null): array
     {
         $data = ['grant_type' => 'client_credentials', 'client_id' => $clientId, 'client_secret' => $clientSecret];
         if ($scopes) {
             $data['scope'] = implode(' ', $scopes);
+        }
+        if ($resource) {
+            $data['resource'] = $resource;
         }
 
         return $this->tokenRequest($data);
@@ -112,7 +123,16 @@ final class Auth
      * without it an agent on-behalf-of token is bound to the acting agent's id. $audience is
      * sent as the RFC 8693 parameter, but LumoAuth binds `aud` from $resource only.
      *
+     * Client authentication: an agent that sends its own token as $actorToken needs none. A
+     * confidential application that exchanges a token authenticates as at the token
+     * endpoint: $clientId with $clientSecret (HTTP Basic by default, or the form body with
+     * $clientAuthMethod `client_secret_post`), or $clientId with $clientAssertion (a
+     * `private_key_jwt` assertion, RFC 7523, signed with your own JWT library). One of the
+     * two, never both.
+     *
      * @param list<string>|null $scopes @return array<string, mixed>
+     *
+     * @throws LumoAuthValidationError before any request for a refused combination
      */
     public function tokenExchange(
         string $subjectToken,
@@ -122,6 +142,11 @@ final class Auth
         string $subjectTokenType = self::ACCESS_TOKEN_TYPE,
         string $actorTokenType = self::ACCESS_TOKEN_TYPE,
         ?string $resource = null,
+        ?string $clientId = null,
+        #[\SensitiveParameter]
+        ?string $clientSecret = null,
+        ?string $clientAssertion = null,
+        string $clientAuthMethod = 'client_secret_basic',
     ): array {
         $data = ['grant_type' => self::TOKEN_EXCHANGE_GRANT, 'subject_token' => $subjectToken, 'subject_token_type' => $subjectTokenType];
         if ($actorToken) {
@@ -137,8 +162,55 @@ final class Auth
         if ($scopes) {
             $data['scope'] = implode(' ', $scopes);
         }
+        $headers = self::clientAuthentication($data, $clientId, $clientSecret, $clientAssertion, $clientAuthMethod);
 
-        return $this->tokenRequest($data);
+        return $this->tokenRequest($data, $headers);
+    }
+
+    /**
+     * Add client authentication to a token request and return the headers it needs.
+     * Without $clientId nothing is added (an agent: the actor token authenticates).
+     *
+     * @param array<string, string> $data
+     * @return array<string, string>
+     */
+    private static function clientAuthentication(array &$data, ?string $clientId, ?string $clientSecret, ?string $clientAssertion, string $method): array
+    {
+        $hasSecret = $clientSecret !== null && $clientSecret !== '';
+        $hasAssertion = $clientAssertion !== null && $clientAssertion !== '';
+        if ($hasSecret && $hasAssertion) {
+            throw new LumoAuthValidationError('Pass clientSecret or clientAssertion, not both: the server accepts one method per request.');
+        }
+        if (($hasSecret || $hasAssertion) && ($clientId === null || $clientId === '')) {
+            throw new LumoAuthValidationError('clientId is required with clientSecret or clientAssertion.');
+        }
+        if ($clientId === null || $clientId === '') {
+            return [];
+        }
+        if ($hasAssertion) {
+            $data['client_id'] = $clientId;
+            $data['client_assertion_type'] = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
+            $data['client_assertion'] = (string) $clientAssertion;
+
+            return [];
+        }
+        if (!$hasSecret) {
+            $data['client_id'] = $clientId;
+
+            return [];
+        }
+        if ($method === 'client_secret_post') {
+            $data['client_id'] = $clientId;
+            $data['client_secret'] = (string) $clientSecret;
+
+            return [];
+        }
+        if ($method !== 'client_secret_basic') {
+            throw new LumoAuthValidationError('clientAuthMethod must be client_secret_basic or client_secret_post.');
+        }
+
+        // LumoAuth reads the Basic credentials as they are (client IDs and secrets are URL-safe).
+        return ['Authorization' => 'Basic ' . base64_encode($clientId . ':' . $clientSecret)];
     }
 
     public function revoke(string $token, ?string $tokenTypeHint = null, ?string $clientId = null, ?string $clientSecret = null): mixed
@@ -165,10 +237,14 @@ final class Auth
         return (array) $this->http->call(Routes::OAUTH_USERINFO, headers: $headers);
     }
 
-    /** @param array<string, string> $data @return array<string, mixed> */
-    private function tokenRequest(array $data): array
+    /**
+     * @param array<string, string> $data
+     * @param array<string, string> $headers
+     * @return array<string, mixed>
+     */
+    private function tokenRequest(array $data, array $headers = []): array
     {
-        // Token endpoints authenticate via the form body — never inject the client's default credential.
-        return (array) $this->http->call(Routes::OAUTH_TOKEN, form: $data, auth: false);
+        // Token endpoints authenticate via the form body or HTTP Basic — never inject the client's default credential.
+        return (array) $this->http->call(Routes::OAUTH_TOKEN, form: $data, headers: $headers, auth: false);
     }
 }

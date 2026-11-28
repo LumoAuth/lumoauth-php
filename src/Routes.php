@@ -37,6 +37,7 @@ final class Routes
     public const AGENTS_ME = 'agents.me';
     public const AGENTS_REPORT_USAGE = 'agents.reportUsage';
     public const AGENTS_REGISTER = 'agents.register';
+    public const AGENTS_ATTEST = 'agents.attest';
     // ── approvals: Push approval for actions
     public const APPROVALS_CREATE = 'approvals.create';
     public const APPROVALS_STATUS = 'approvals.status';
@@ -95,6 +96,7 @@ final class Routes
         'agents.me' => ['GET', '/orgs/{orgId}/api/v1/agents/me'],
         'agents.reportUsage' => ['POST', '/orgs/{orgId}/api/v1/agents/me/usage'],
         'agents.register' => ['POST', '/orgs/{orgId}/api/v1/agents/register'],
+        'agents.attest' => ['POST', '/orgs/{orgId}/api/v1/agents/{agentId}/attest'],
         'approvals.create' => ['POST', '/orgs/{orgId}/api/v1/agents/me/approvals'],
         'approvals.status' => ['GET', '/orgs/{orgId}/api/v1/agents/me/approvals/{token}/status'],
         'oauth.authorize' => ['GET', '/orgs/{orgId}/api/v1/oauth/authorize'],

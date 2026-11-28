@@ -8,6 +8,7 @@ use LumoAuth\Error\LumoAuthApprovalNotDeliveredError;
 use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Resource\Approvals;
+use LumoAuth\Resource\Auth;
 use LumoAuth\Resource\Delegation;
 
 final class ResourcesTest extends TestCase
@@ -83,6 +84,17 @@ final class ResourcesTest extends TestCase
 
         self::assertSame([['slug' => 'dept']], $lumo->abac->attributeDefinitions('user'));
         self::assertStringEndsWith('/abac/attribute-definitions?type=user', (string) $this->fake->last()->getUri());
+    }
+
+    public function testAbacDecisionKeepsTheServerTypes(): void
+    {
+        // The server sends a policy id as a number. The decision is returned as decoded,
+        // so a matched policy keeps its integer id (the Go and .NET models expected a string).
+        $decision = ['allowed' => true, 'reason' => 'Allowed by policy', 'matchedPolicies' => [['id' => 42, 'name' => 'Office hours', 'effect' => 'allow']], 'user_id' => 'u1'];
+        $this->fake->queue(200, $decision);
+        $result = $this->client()->abac->check('document', 'read', 'd1');
+        self::assertSame($decision, $result);
+        self::assertSame(42, $result['matchedPolicies'][0]['id']);
     }
 
     public function testAbacBulkSendsOneSharedEnvironment(): void
@@ -260,6 +272,108 @@ final class ResourcesTest extends TestCase
         self::assertSame('Bearer explicit', $this->fake->last()->getHeaderLine('Authorization'));
     }
 
+    public function testTokenExchangeClientAuthentication(): void
+    {
+        $lumo = $this->client();
+        $auth = $lumo->auth;
+        $this->fake->queue(200, ['access_token' => 'a'])->queue(200, ['access_token' => 'b'])->queue(200, ['access_token' => 'c'])->queue(200, ['access_token' => 'd']);
+
+        // An agent: the actor token authenticates, nothing else is sent.
+        $auth->tokenExchange('user-at', actorToken: 'agent-at');
+        parse_str((string) $this->fake->last()->getBody(), $form);
+        self::assertArrayNotHasKey('client_id', $form);
+        self::assertFalse($this->fake->last()->hasHeader('Authorization'));
+        self::assertFalse($this->fake->last()->hasHeader('X-API-Key'));
+
+        // A confidential application: HTTP Basic by default.
+        $auth->tokenExchange('user-at', resource: 'https://api.example.com', clientId: 'client_1', clientSecret: 's3cr3t');
+        self::assertSame('Basic ' . base64_encode('client_1:s3cr3t'), $this->fake->last()->getHeaderLine('Authorization'));
+        parse_str((string) $this->fake->last()->getBody(), $form);
+        self::assertSame(['grant_type' => Auth::TOKEN_EXCHANGE_GRANT, 'subject_token' => 'user-at', 'subject_token_type' => Auth::ACCESS_TOKEN_TYPE, 'resource' => 'https://api.example.com'], $form);
+
+        $auth->tokenExchange('user-at', clientId: 'client_1', clientSecret: 's3cr3t', clientAuthMethod: 'client_secret_post');
+        parse_str((string) $this->fake->last()->getBody(), $form);
+        self::assertSame(['client_1', 's3cr3t'], [$form['client_id'], $form['client_secret']]);
+        self::assertFalse($this->fake->last()->hasHeader('Authorization'));
+
+        $auth->tokenExchange('user-at', clientId: 'client_1', clientAssertion: 'eyJ.a.s');
+        parse_str((string) $this->fake->last()->getBody(), $form);
+        self::assertSame('urn:ietf:params:oauth:client-assertion-type:jwt-bearer', $form['client_assertion_type']);
+        self::assertSame(['client_1', 'eyJ.a.s'], [$form['client_id'], $form['client_assertion']]);
+
+        $sent = count($this->fake->requests);
+        foreach ([['clientId' => 'c', 'clientSecret' => 's', 'clientAssertion' => 'a'], ['clientSecret' => 's'], ['clientId' => 'c', 'clientSecret' => 's', 'clientAuthMethod' => 'tls_client_auth']] as $options) {
+            try {
+                $auth->tokenExchange('user-at', ...$options);
+                self::fail('expected a validation error');
+            } catch (LumoAuthValidationError) {
+                // expected
+            }
+        }
+        self::assertCount($sent, $this->fake->requests, 'no request for a refused combination');
+    }
+
+    public function testClientCredentialsSendsTheResource(): void
+    {
+        $lumo = $this->client();
+        $this->fake->queue(200, ['access_token' => 'at']);
+        $lumo->auth->clientCredentials('cid', 'sec', ['read'], resource: 'https://api.example.com');
+        parse_str((string) $this->fake->last()->getBody(), $form);
+        self::assertSame(['grant_type' => 'client_credentials', 'client_id' => 'cid', 'client_secret' => 'sec', 'scope' => 'read', 'resource' => 'https://api.example.com'], $form);
+    }
+
+    public function testAgentsAttestSendsNoClientCredential(): void
+    {
+        $lumo = $this->client();
+        $answer = ['access_token' => 'eyJ.agent', 'token_type' => 'Bearer', 'expires_in' => 900, 'scope' => 'orders:read', 'identity' => ['provider' => 'github']];
+        $this->fake->queue(200, $answer)->queue(200, $answer);
+        self::assertSame($answer, $lumo->agents->attest('agt_1', 'eyJ.oidc', ['orders:read', '']));
+        $req = $this->fake->last();
+        self::assertSame('POST', $req->getMethod());
+        self::assertSame('https://auth.acme.test/orgs/acme-corp/api/v1/agents/agt_1/attest', (string) $req->getUri());
+        self::assertSame(['attestation_token' => 'eyJ.oidc', 'scope' => 'orders:read'], $this->fake->lastJson());
+        // The OIDC token is the proof: the client's API key is not sent.
+        self::assertFalse($req->hasHeader('X-API-Key'));
+        self::assertFalse($req->hasHeader('Authorization'));
+
+        $lumo->agents->attest('agt_1', 'eyJ.oidc');
+        self::assertSame(['attestation_token' => 'eyJ.oidc'], $this->fake->lastJson());
+
+        $this->fake->queue(401, ['error' => 'attestation_rejected', 'error_description' => 'Attestation rejected']);
+        try {
+            $lumo->agents->attest('agt_1', 'bad');
+            self::fail('expected 401');
+        } catch (\LumoAuth\Error\LumoAuthAuthenticationError $e) {
+            self::assertSame('attestation_rejected', $e->errorCode);
+        }
+
+        $this->fake->queue(200, ['token_type' => 'Bearer']);
+        try {
+            $lumo->agents->attest('agt_1', 'eyJ.oidc');
+            self::fail('expected a validation error');
+        } catch (LumoAuthValidationError) {
+            // expected: no token in the answer
+        }
+
+        $count = count($this->fake->requests);
+        foreach ([['', 't'], ['agt_1', ' ']] as [$id, $token]) {
+            try {
+                $lumo->agents->attest($id, $token);
+                self::fail('expected a validation error');
+            } catch (LumoAuthValidationError) {
+                // expected
+            }
+        }
+        self::assertCount($count, $this->fake->requests, 'no request for an empty argument');
+    }
+
+    public function testAttestOnACustomDomain(): void
+    {
+        $this->fake->queue(200, ['access_token' => 'at']);
+        $this->client(orgId: null, customDomain: 'auth.acme.com')->agents->attest('agt_1', 't');
+        self::assertSame('https://auth.acme.com/api/v1/agents/agt_1/attest', (string) $this->fake->last()->getUri());
+    }
+
     public function testTokenExchangeDeclaresTheTokenTypes(): void
     {
         $lumo = $this->client();
@@ -316,6 +430,43 @@ final class ResourcesTest extends TestCase
             } catch (\LumoAuth\Error\LumoAuthValidationError) {
                 // expected
             }
+        }
+    }
+
+    public function testDelegationConsentAsTheApplicationWithPkce(): void
+    {
+        $lumo = $this->client(apiKey: null);
+        $url = $lumo->delegation->consentUrl('client_app', 'https://app.example.com/callback', ['openid', 'documents:read', 'offline_access'], 'st', codeChallenge: 'chal');
+        parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+        self::assertSame(['response_type' => 'code', 'client_id' => 'client_app', 'redirect_uri' => 'https://app.example.com/callback', 'scope' => 'openid documents:read offline_access', 'state' => 'st', 'code_challenge' => 'chal', 'code_challenge_method' => 'S256'], $query);
+
+        // Without a challenge the URL of earlier releases is kept.
+        parse_str((string) parse_url($lumo->delegation->consentUrl('client_app', 'https://app.example.com/callback'), PHP_URL_QUERY), $old);
+        self::assertSame(['consent', 'offline'], [$old['prompt'], $old['access_type']]);
+
+        $this->fake->queue(200, ['access_token' => 'user-at', 'refresh_token' => 'user-rt'])->queue(200, []);
+        $lumo->delegation->exchangeCode('code', 'https://app.example.com/callback', 'client_app', 'app-secret', codeVerifier: 'verifier');
+        parse_str((string) $this->fake->last()->getBody(), $form);
+        self::assertSame(['grant_type' => 'authorization_code', 'code' => 'code', 'redirect_uri' => 'https://app.example.com/callback', 'client_id' => 'client_app', 'client_secret' => 'app-secret', 'code_verifier' => 'verifier'], $form);
+
+        $lumo->delegation->revoke('user-rt', clientId: 'client_app', clientSecret: 'app-secret');
+        parse_str((string) $this->fake->last()->getBody(), $form);
+        self::assertStringEndsWith('/oauth/revoke', (string) $this->fake->last()->getUri());
+        self::assertSame(['token' => 'user-rt', 'token_type_hint' => 'refresh_token', 'client_id' => 'client_app', 'client_secret' => 'app-secret'], $form);
+    }
+
+    public function testDelegationDepthMatchesTheServer(): void
+    {
+        // LumoAuth refuses a sixth actor with 400 invalid_request "Delegation chain too deep: …".
+        self::assertSame(5, Delegation::MAX_DELEGATION_DEPTH);
+        $this->fake->queue(400, ['error' => 'invalid_request', 'error_description' => 'Delegation chain too deep: act nesting depth 6 exceeds the maximum of 5']);
+        try {
+            $this->client(apiKey: null)->delegation->exchange('user-at', 'sub-agent-at');
+            self::fail('expected the refusal');
+        } catch (\LumoAuth\Error\LumoAuthApiError $e) {
+            self::assertSame(400, $e->statusCode);
+            self::assertSame('invalid_request', $e->errorCode);
+            self::assertStringStartsWith('Delegation chain too deep', $e->getMessage());
         }
     }
 

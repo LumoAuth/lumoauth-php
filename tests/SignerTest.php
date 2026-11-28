@@ -83,10 +83,12 @@ final class SignerTest extends TestCase
     {
         $lumo = $this->client(apiKey: null);
         $aauth = new AAuthClient(self::VECTOR['private_key_pem'], $lumo->http(), 'acme-corp');
-        $this->fake->queue(401, ['auth_url' => 'https://auth/consent', 'request_token' => 'rt'])->queue(200, ['access_token' => 'at']);
+        // LumoAuth asks for consent with a 200 that carries a request token and the consent address.
+        $consentAnswer = ['request_type' => 'auth', 'request_token' => 'rt', 'authorization_uri' => 'https://auth/consent', 'expires_in' => 600];
+        $this->fake->queue(200, $consentAnswer)->queue(200, ['access_token' => 'at']);
 
         $consent = $aauth->requestAuthorization('RESOURCE_TOKEN', 'read', agentToken: 'AGENT');
-        self::assertSame(['authorization_required' => true, 'auth_url' => 'https://auth/consent', 'request_token' => 'rt'], $consent);
+        self::assertSame($consentAnswer + ['authorization_required' => true, 'auth_url' => 'https://auth/consent'], $consent);
         $req = $this->fake->last();
         self::assertSame('https://auth.acme.test/orgs/acme-corp/api/v1/aauth/agent/token', (string) $req->getUri());
         self::assertSame('agent_token=AGENT', $req->getHeaderLine('Agent-Auth'));
@@ -95,6 +97,36 @@ final class SignerTest extends TestCase
 
         self::assertSame(['access_token' => 'at'], $aauth->refresh('rt', 'RESOURCE_TOKEN', 'AGENT'));
         self::assertSame(['request_type' => 'refresh', 'refresh_token' => 'rt', 'resource_token' => 'RESOURCE_TOKEN'], $this->fake->lastJson());
+    }
+
+    public function testAAuthAuthorizationResultsByStatus(): void
+    {
+        $aauth = new AAuthClient(self::VECTOR['private_key_pem'], $this->client(apiKey: null)->http(), 'acme-corp');
+
+        // A granted token is returned as it is.
+        $granted = ['request_type' => 'auth', 'auth_token' => 'eyJ.auth', 'token_type' => 'auth+jwt', 'expires_in' => 900];
+        $this->fake->queue(200, $granted);
+        self::assertSame($granted, $aauth->requestAuthorization('RT', 'read', agentToken: 'AGENT'));
+
+        // A refused signature is an error, not the consent case.
+        $this->fake->queue(401, ['error' => 'authentication_required', 'error_description' => 'signature_invalid', 'auth_server' => 'https://auth.acme.test/orgs/acme-corp/api/v1'], ['WWW-Authenticate' => 'AAuth error="signature_invalid"']);
+        try {
+            $aauth->requestAuthorization('RT', 'read', agentToken: 'AGENT');
+            self::fail('expected LumoAuthAuthenticationError');
+        } catch (\LumoAuth\Error\LumoAuthAuthenticationError $e) {
+            self::assertSame(401, $e->statusCode);
+            self::assertSame('authentication_required', $e->errorCode);
+            self::assertSame('signature_invalid', $e->body['error_description']);
+        }
+
+        // An older answer shape (401 with a consent address) is still the consent case.
+        $this->fake->queue(401, ['auth_url' => 'https://auth/consent', 'request_token' => 'rt']);
+        self::assertSame(['authorization_required' => true, 'auth_url' => 'https://auth/consent', 'request_token' => 'rt'], $aauth->requestAuthorization('RT', 'read', agentToken: 'AGENT'));
+
+        // Any other error status still throws.
+        $this->fake->queue(400, ['error' => 'invalid_request']);
+        $this->expectException(\LumoAuth\Error\LumoAuthApiError::class);
+        $aauth->requestAuthorization('RT', 'read', agentToken: 'AGENT');
     }
 
     public function testSignedRequestCoversTheBearerToken(): void

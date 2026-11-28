@@ -14,13 +14,13 @@ namespace LumoAuth\Error;
  *   │   ├── LumoAuthPermissionDeniedError      PERMISSION_DENIED (403, requiredScopes)
  *   │   ├── LumoAuthNotFoundError              NOT_FOUND (404)
  *   │   └── LumoAuthRateLimitError             RATE_LIMITED (429)
+ *   │       └── LumoAuthBudgetExceededError    BUDGET_EXCEEDED (429 with body code budget_exceeded)
  *   ├── LumoAuthValidationError                VALIDATION_ERROR
  *   ├── LumoAuthConfigError                    CONFIG_ERROR
  *   ├── LumoAuthNetworkError                   NETWORK_ERROR
  *   ├── LumoAuthApprovalDeniedError            APPROVAL_DENIED
  *   ├── LumoAuthApprovalTimeoutError           APPROVAL_TIMEOUT
- *   ├── LumoAuthApprovalNotDeliveredError      APPROVAL_NOT_DELIVERED (202 email fallback / 428; $reason)
- *   └── LumoAuthBudgetExceededError            BUDGET_EXCEEDED
+ *   └── LumoAuthApprovalNotDeliveredError      APPROVAL_NOT_DELIVERED (202 email fallback / 428; $reason)
  */
 class LumoAuthError extends \RuntimeException
 {

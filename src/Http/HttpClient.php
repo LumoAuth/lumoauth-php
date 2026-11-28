@@ -8,6 +8,7 @@ use Http\Discovery\Psr17FactoryDiscovery;
 use Http\Discovery\Psr18ClientDiscovery;
 use LumoAuth\Error\LumoAuthApiError;
 use LumoAuth\Error\LumoAuthAuthenticationError;
+use LumoAuth\Error\LumoAuthBudgetExceededError;
 use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthNetworkError;
 use LumoAuth\Error\LumoAuthNotFoundError;
@@ -28,7 +29,9 @@ use Psr\Http\Message\StreamFactoryInterface;
  *   Explicit `Authorization` / `X-API-Key` headers passed per request win.
  * - Maps error statuses to the typed errors in LumoAuth\Error, reading
  *   `error_description` / `message` / `detail` / `error` and `code` from JSON
- *   bodies (sdk-contract/errors.json).
+ *   bodies (sdk-contract/errors.json). A 429 with the body code
+ *   `budget_exceeded` throws LumoAuthBudgetExceededError, which is a
+ *   LumoAuthRateLimitError (`body_code_map`).
  * - Wraps transport exceptions in LumoAuthNetworkError.
  * - Returns decoded JSON (array|scalar) or null for 204 / empty bodies.
  * - Holds the one address rule of the SDK ({@see self::route()}): on the platform
@@ -319,8 +322,11 @@ final class HttpClient
         [$message, $code] = self::extractError($status, $body);
         $class = self::STATUS_ERRORS[$status] ?? null;
         if ($class === LumoAuthRateLimitError::class) {
-            $retryAfter = $response->getHeaderLine('Retry-After');
-            throw new LumoAuthRateLimitError($message, $code ?? 'RATE_LIMITED', $status, $body, is_numeric($retryAfter) ? (float) $retryAfter : null);
+            $seconds = self::retryAfterSeconds($response->getHeaderLine('Retry-After'));
+            if ($code === 'budget_exceeded') {
+                throw new LumoAuthBudgetExceededError($message, retryAfter: $seconds, body: $body, errorCode: $code);
+            }
+            throw new LumoAuthRateLimitError($message, $code ?? 'RATE_LIMITED', $status, $body, $seconds);
         }
         if ($class !== null) {
             /** @var LumoAuthApiError $default */
@@ -356,6 +362,34 @@ final class HttpClient
         }
 
         return $this->orgId;
+    }
+
+    /**
+     * Seconds from a `Retry-After` header (RFC 9110 section 10.2.3): a number of seconds
+     * (`120`) or an HTTP date (`Fri, 27 Nov 2026 18:00:00 GMT`). A date gives the seconds
+     * from now until that date, and 0 for a date in the past. Anything else gives null.
+     */
+    public static function retryAfterSeconds(string $value, ?float $now = null): ?float
+    {
+        $text = trim($value);
+        if ($text === '') {
+            return null;
+        }
+        if (is_numeric($text)) {
+            $seconds = (float) $text;
+
+            return is_finite($seconds) && $seconds >= 0 ? $seconds : null;
+        }
+        // IMF-fixdate, the obsolete RFC 850 form and the asctime form (always UTC).
+        foreach (['D, d M Y H:i:s \G\M\T', 'l, d-M-y H:i:s \G\M\T', 'D M j H:i:s Y', 'D M  j H:i:s Y'] as $format) {
+            $date = \DateTimeImmutable::createFromFormat('!' . $format, $text, new \DateTimeZone('UTC'));
+            $errors = \DateTimeImmutable::getLastErrors();
+            if ($date !== false && ($errors === false || ($errors['warning_count'] === 0 && $errors['error_count'] === 0))) {
+                return max(0.0, (float) $date->getTimestamp() - ($now ?? microtime(true)));
+            }
+        }
+
+        return null;
     }
 
     private static function parseBody(ResponseInterface $response): mixed

@@ -24,14 +24,25 @@ use Psr\Http\Message\RequestInterface;
  * the request. It never uses the `Host` or `X-Forwarded-*` headers, and it never
  * reads the request body.
  *
- * verify() throws when LumoAuth cannot be reached or when it rejects your own
- * application (401, 403, 404, 429). Let that error reach your framework's error
- * handler, so that the personal agent gets a generic 5xx answer. Never relay it.
+ * verify() throws when LumoAuth cannot be reached, when the protocol is switched off
+ * for the organization (404), or when it rejects your own application (401, 403, 429).
+ * Never relay that error. Answer the personal agent with UNAVAILABLE_STATUS and
+ * UNAVAILABLE_BODY (503 `temporarily_unavailable`, `Cache-Control: no-store`), as the
+ * Symfony and Laravel helpers do, and log the cause.
  */
 final class PoppyGuard
 {
     /** The request attribute under which the framework helpers store the PoppyVerification. */
     public const REQUEST_ATTRIBUTE = 'lumoauth.poppy';
+
+    /** The status for a request that could not be verified at all (the same in every SDK). */
+    public const UNAVAILABLE_STATUS = 503;
+
+    /** The body for a request that could not be verified at all. Nothing of the cause is in it. */
+    public const UNAVAILABLE_BODY = [
+        'error' => 'temporarily_unavailable',
+        'error_description' => 'Requests from personal agents cannot be verified right now.',
+    ];
 
     /** The public origin, without trailing slashes. */
     public readonly string $publicOrigin;

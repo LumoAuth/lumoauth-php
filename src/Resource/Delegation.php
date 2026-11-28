@@ -9,8 +9,12 @@ use LumoAuth\Http\HttpClient;
 /** Chain of agency: consent flow helpers, RFC 8693 token exchange, `act` chain introspection. */
 final class Delegation
 {
-    /** Maximum delegation depth enforced by LumoAuth. */
-    public const MAX_DELEGATION_DEPTH = 3;
+    /**
+     * The most actors that a delegation chain can hold. LumoAuth refuses a token exchange
+     * whose `act` chain would be deeper with 400 `invalid_request` ("Delegation chain too
+     * deep: …"), which throws LumoAuthApiError.
+     */
+    public const MAX_DELEGATION_DEPTH = 5;
 
     private readonly Auth $auth;
 
@@ -20,19 +24,34 @@ final class Delegation
     }
 
     /**
-     * The URL where a user grants the agent delegated access. Without scopes it asks for `documents:read`.
+     * The URL where a person consents to delegated access. The person consents to an
+     * APPLICATION: $clientId is the client ID of an application of the organization and
+     * $redirectUri one of its registered redirect URIs. An agent's ID is refused (an agent
+     * never starts a sign-in). Pass a PKCE $codeChallenge (S256, required for a public
+     * application); add `offline_access` to $scopes for a refresh token, which revoke()
+     * needs. Without scopes it asks for `documents:read`. Without $codeChallenge the URL
+     * carries `prompt=consent` and `access_type=offline`, as in earlier releases.
      *
      * @param list<string>|null $scopes
      */
-    public function consentUrl(string $clientId, string $redirectUri, ?array $scopes = null, ?string $state = null): string
+    public function consentUrl(string $clientId, string $redirectUri, ?array $scopes = null, ?string $state = null, ?string $codeChallenge = null): string
     {
+        if ($codeChallenge !== null && $codeChallenge !== '') {
+            return $this->auth->authorizationUrl($clientId, $redirectUri, implode(' ', $scopes ?: ['documents:read']), $state, codeChallenge: $codeChallenge, codeChallengeMethod: 'S256');
+        }
+
         return $this->auth->authorizationUrl($clientId, $redirectUri, implode(' ', $scopes ?: ['documents:read']), $state, prompt: 'consent', accessType: 'offline');
     }
 
-    /** @return array<string, mixed> */
-    public function exchangeCode(string $code, string $redirectUri, string $clientId, ?string $clientSecret = null): array
+    /**
+     * Redeem the consent code as the application: its client ID, its secret when it is
+     * confidential, and the PKCE verifier. Never with the agent's credentials.
+     *
+     * @return array<string, mixed>
+     */
+    public function exchangeCode(string $code, string $redirectUri, string $clientId, ?string $clientSecret = null, ?string $codeVerifier = null): array
     {
-        return $this->auth->exchangeCode($code, $redirectUri, $clientId, $clientSecret);
+        return $this->auth->exchangeCode($code, $redirectUri, $clientId, $clientSecret, $codeVerifier);
     }
 
     /** @return array<string, mixed> */
@@ -52,6 +71,12 @@ final class Delegation
         return $this->auth->tokenExchange($subjectToken, actorToken: $actorToken, scopes: $scopes, resource: $resource);
     }
 
+    /**
+     * Revoke the person's refresh token as the application ($clientId and, for a
+     * confidential application, $clientSecret of the application that holds it). That ends
+     * the whole grant, including every delegated token that an agent got from it. The
+     * agent's own credentials cannot revoke the application's token.
+     */
     public function revoke(string $token, string $tokenTypeHint = 'refresh_token', ?string $clientId = null, ?string $clientSecret = null): mixed
     {
         return $this->auth->revoke($token, $tokenTypeHint, $clientId, $clientSecret);

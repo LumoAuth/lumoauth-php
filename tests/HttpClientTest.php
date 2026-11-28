@@ -6,6 +6,7 @@ namespace LumoAuth\Tests;
 
 use LumoAuth\Error\LumoAuthApiError;
 use LumoAuth\Error\LumoAuthAuthenticationError;
+use LumoAuth\Error\LumoAuthBudgetExceededError;
 use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthNetworkError;
 use LumoAuth\Error\LumoAuthNotFoundError;
@@ -137,6 +138,82 @@ final class HttpClientTest extends TestCase
         } catch (LumoAuthRateLimitError $e) {
             self::assertSame(7.0, $e->retryAfter);
             self::assertSame('rate_limited', $e->errorCode);
+            self::assertNotInstanceOf(LumoAuthBudgetExceededError::class, $e);
+        }
+    }
+
+    /** @return iterable<string, array{0: string, 1: ?float}> */
+    public static function retryAfterValues(): iterable
+    {
+        yield 'seconds' => ['12', 12.0];
+        yield 'zero with spaces' => [' 0 ', 0.0];
+        yield 'fraction' => ['1.5', 1.5];
+        // RFC 9110: an HTTP date in each of its three forms; the time is 100 s ahead.
+        yield 'IMF-fixdate' => ['Fri, 27 Nov 2026 18:01:40 GMT', 100.0];
+        yield 'RFC 850' => ['Friday, 27-Nov-26 18:01:40 GMT', 100.0];
+        yield 'asctime' => ['Fri Nov 27 18:01:40 2026', 100.0];
+        yield 'date in the past' => ['Fri, 27 Nov 2026 17:00:00 GMT', 0.0];
+        yield 'negative' => ['-5', null];
+        yield 'text' => ['soon', null];
+        yield 'empty' => ['', null];
+        yield 'impossible date' => ['Fri, 31 Nov 2026 18:01:40 GMT', null];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('retryAfterValues')]
+    public function testRetryAfterAcceptsSecondsAndHttpDates(string $value, ?float $expected): void
+    {
+        $now = 1795802400.0; // Fri, 27 Nov 2026 18:00:00 GMT
+        self::assertSame($expected, \LumoAuth\Http\HttpClient::retryAfterSeconds($value, $now));
+    }
+
+    public function testRateLimitReadsAnHttpDate(): void
+    {
+        $later = gmdate('D, d M Y H:i:s \G\M\T', time() + 120);
+        $this->fake->queue(429, ['error' => 'rate_limit_exceeded'], ['Retry-After' => $later]);
+        try {
+            $this->client()->http()->call(Routes::PERMISSIONS_LIST);
+            self::fail('expected rate limit');
+        } catch (LumoAuthRateLimitError $e) {
+            self::assertGreaterThanOrEqual(110.0, $e->retryAfter);
+            self::assertLessThanOrEqual(120.0, $e->retryAfter);
+        }
+    }
+
+    /** @return iterable<string, array{0: array<string, mixed>}> */
+    public static function budgetBodies(): iterable
+    {
+        // The agent endpoints (Ask, token, JIT, attestation) and the Admin API envelope.
+        yield 'agent endpoint' => [['error' => 'budget_exceeded', 'error_description' => 'Agent budget exceeded']];
+        yield 'admin api' => [['error' => 'budget_exceeded', 'message' => 'Agent budget exceeded', 'status' => 429]];
+    }
+
+    /** @param array<string, mixed> $body */
+    #[\PHPUnit\Framework\Attributes\DataProvider('budgetBodies')]
+    public function testSpentBudgetThrowsTheBudgetError(array $body): void
+    {
+        $this->fake->queue(429, $body, ['Retry-After' => '3600']);
+        try {
+            $this->client()->http()->call(Routes::AGENTS_ASK, json: ['action' => 'reports:read']);
+            self::fail('expected the budget error');
+        } catch (LumoAuthBudgetExceededError $e) {
+            // Still a rate-limit error, so an older catch block keeps catching it.
+            self::assertInstanceOf(LumoAuthRateLimitError::class, $e);
+            self::assertSame(429, $e->statusCode);
+            self::assertSame('budget_exceeded', $e->errorCode);
+            self::assertSame(3600.0, $e->retryAfter);
+            self::assertSame('Agent budget exceeded', $e->getMessage());
+            self::assertSame($body, $e->body);
+        }
+    }
+
+    public function testBudgetCodeOnAnotherStatusIsNotTheBudgetError(): void
+    {
+        $this->fake->queue(403, ['error' => 'budget_exceeded']);
+        try {
+            $this->client()->http()->call(Routes::PERMISSIONS_LIST);
+            self::fail('expected a 403');
+        } catch (LumoAuthPermissionDeniedError $e) {
+            self::assertNotInstanceOf(LumoAuthBudgetExceededError::class, $e);
         }
     }
 

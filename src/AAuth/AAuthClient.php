@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LumoAuth\AAuth;
 
 use LumoAuth\Error\LumoAuthApiError;
+use LumoAuth\Error\LumoAuthAuthenticationError;
 use LumoAuth\Error\LumoAuthError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
@@ -46,11 +47,22 @@ final class AAuthClient
     }
 
     /**
-     * Ask for an access token for a resource. When the server needs user
-     * consent it answers 401 with an `auth_url`; that is returned as
-     * `['authorization_required' => true, 'auth_url' => …, 'request_token' => …]`.
+     * Ask for an access token for a resource.
      *
-     * @return array<string, mixed>
+     * When the user must consent first, LumoAuth answers 200 with a `request_token`
+     * and an `authorization_uri`, and no `auth_token`. That answer is returned with
+     * `authorization_required` true and `auth_url` (the same value as
+     * `authorization_uri`): send the user there, then call exchangeCode().
+     *
+     * A 401 means that LumoAuth refused the agent token or the signature
+     * (`authentication_required`): it throws LumoAuthAuthenticationError. Only a 401
+     * that carries a consent address is still read as the consent case.
+     *
+     * @return array<string, mixed> the token response, or the consent answer with
+     *         `authorization_required`, `auth_url`, `authorization_uri`, `request_token`, `expires_in`
+     *
+     * @throws LumoAuthAuthenticationError 401: the agent token or the signature was not accepted
+     * @throws LumoAuthApiError any other error status
      */
     public function requestAuthorization(string $resourceToken, string $scope, ?string $agentToken = null, ?string $redirectUri = null): array
     {
@@ -62,17 +74,40 @@ final class AAuthClient
             $body['redirect_uri'] = $redirectUri;
         }
         $response = $this->post($body, $agentToken);
-        if ($response->getStatusCode() === 401) {
-            $data = self::json($response);
-
-            return [
+        $status = $response->getStatusCode();
+        $data = self::json($response);
+        if ($status === 200 && $data !== null && !isset($data['auth_token'])
+            && (self::filled($data['request_token'] ?? null) || self::filled($data['authorization_uri'] ?? null))) {
+            return $data + [
                 'authorization_required' => true,
-                'auth_url' => (string) ($data['auth_url'] ?? ''),
-                'request_token' => (string) ($data['request_token'] ?? ''),
+                'auth_url' => (string) ($data['authorization_uri'] ?? ''),
             ];
+        }
+        if ($status === 401) {
+            $consentUrl = $data['authorization_uri'] ?? $data['auth_url'] ?? null;
+            if (self::filled($consentUrl)) {
+                // LumoAuth never asks for consent with a 401; an answer of this shape is still accepted.
+                return [
+                    'authorization_required' => true,
+                    'auth_url' => (string) $consentUrl,
+                    'request_token' => (string) ($data['request_token'] ?? ''),
+                ];
+            }
+            $text = (string) $response->getBody();
+            throw new LumoAuthAuthenticationError(
+                sprintf('AAuth authorization failed: HTTP 401 — %s', $text),
+                is_string($data['error'] ?? null) && $data['error'] !== '' ? $data['error'] : 'AUTHENTICATION_ERROR',
+                401,
+                $data ?? $text,
+            );
         }
 
         return $this->ok($response, 'AAuth authorization failed');
+    }
+
+    private static function filled(mixed $value): bool
+    {
+        return is_string($value) && trim($value) !== '';
     }
 
     /** Redeem a consent code (single use; `$redirectUri` must match exactly). @return array<string, mixed> */

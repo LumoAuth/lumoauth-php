@@ -356,7 +356,16 @@ final class LaravelRequirePoppySessionTest extends TestCase
         self::assertSame([], $this->seen, 'the route never ran');
     }
 
-    public function testAnSdkErrorIsThrownAndNothingIsRelayed(): void
+    private static function assertUnavailable(Response $response, string $name = ''): void
+    {
+        self::assertSame(503, $response->getStatusCode(), $name);
+        self::assertNotInstanceOf(PoppyRefusalResponse::class, $response, $name);
+        self::assertSame(['error' => 'temporarily_unavailable', 'error_description' => 'Requests from personal agents cannot be verified right now.'], json_decode((string) $response->getContent(), true), $name);
+        self::assertStringContainsString('no-store', (string) $response->headers->get('Cache-Control'), $name);
+        self::assertFalse($response->headers->has('WWW-Authenticate'), $name);
+    }
+
+    public function testAnSdkErrorIsAnswered503AndNothingIsRelayed(): void
     {
         $this->needLaravel();
         if (!PoppyVectors::available()) {
@@ -371,25 +380,18 @@ final class LaravelRequirePoppySessionTest extends TestCase
             }
             ++$errors;
             $this->fake->queue($case['answer']['status'], PoppyVectors::json('answer_cases', $i, 'answer', 'body'), $case['answer']['headers']);
-            try {
-                $this->dispatch($app, $this->request());
-                self::fail($case['name'] . ' was answered');
-            } catch (LumoAuthError $e) {
-                self::assertSame('LumoAuth\\Error\\' . $case['expect']['error_class'], $e::class, $case['name']);
-            }
+            self::assertUnavailable($this->dispatch($app, $this->request()), $case['name']);
         }
         self::assertSame(count(array_filter(PoppyVectors::cases('answer_cases'), static fn (array $c): bool => $c['expect']['outcome'] === 'error')), $errors);
 
         $this->fake->fail(new FakeTransportException('connection refused'));
-        try {
-            $this->dispatch($app, $this->request());
-            self::fail('a transport failure was answered');
-        } catch (LumoAuthError) {
-        }
+        $response = $this->dispatch($app, $this->request());
+        self::assertUnavailable($response, 'transport failure');
+        self::assertStringNotContainsString('connection refused', (string) $response->getContent());
         self::assertSame([], $this->seen, 'the route never ran');
     }
 
-    public function testLaravelAnswersAnSdkErrorWithAGeneric500(): void
+    public function testLaravelAnswersAnSdkErrorWith503(): void
     {
         $this->needLaravel();
         $app = $this->app();
@@ -402,10 +404,8 @@ final class LaravelRequirePoppySessionTest extends TestCase
         $this->fake->queue(403, ['error' => 'insufficient_scope', 'error_description' => 'Add the "poppy:verify" scope to this application to let it verify Session headers.']);
         $response = $this->dispatch($app, $this->request('/api/orders', 'GET', ['HTTP_ACCEPT' => 'application/json']));
 
-        self::assertSame(500, $response->getStatusCode());
-        self::assertNotInstanceOf(PoppyRefusalResponse::class, $response);
-        self::assertFalse($response->headers->has('WWW-Authenticate'));
-        self::assertSame(['message' => 'Server Error'], json_decode((string) $response->getContent(), true));
+        self::assertUnavailable($response);
+        self::assertStringNotContainsString('poppy:verify', (string) $response->getContent());
         self::assertSame([], $this->seen);
     }
 

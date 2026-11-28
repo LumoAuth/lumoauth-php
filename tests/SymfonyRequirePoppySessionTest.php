@@ -108,6 +108,8 @@ final class SymfonyRequirePoppySessionTest extends TestCase
      *
      * @param RequirePoppySession|null $rule replaces the attributes of the controller, for the vector cases
      */
+    private ?\Psr\Log\AbstractLogger $log = null;
+
     private function kernel(?string $publicOrigin = self::ORIGIN, ?RequirePoppySession $rule = null, bool $errorPage = false): HttpKernel
     {
         $dispatcher = new EventDispatcher();
@@ -116,7 +118,16 @@ final class SymfonyRequirePoppySessionTest extends TestCase
                 $event->setController($event->getController(), [RequirePoppySession::class => [$rule]]);
             }, 10);
         }
-        $listener = new RequirePoppySessionListener(fn (): LumoAuth => $this->lumo(), $publicOrigin);
+        $this->log ??= new class extends \Psr\Log\AbstractLogger {
+            /** @var list<string> */
+            public array $lines = [];
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                $this->lines[] = $level . ' ' . str_replace('{error}', (string) ($context['error'] ?? ''), (string) $message);
+            }
+        };
+        $listener = new RequirePoppySessionListener(fn (): LumoAuth => $this->lumo(), $publicOrigin, $this->log);
         $dispatcher->addListener(KernelEvents::CONTROLLER, [$listener, 'onKernelController']);
         // Calls Response::prepare(), as in every Symfony application.
         $dispatcher->addSubscriber(new ResponseListener('UTF-8'));
@@ -299,7 +310,17 @@ final class SymfonyRequirePoppySessionTest extends TestCase
         self::assertSame([], $this->controller->seen, 'the action never ran');
     }
 
-    public function testAnSdkErrorIsThrownAndNothingIsRelayed(): void
+    private static function assertUnavailable(Response $response, string $name = ''): void
+    {
+        self::assertSame(503, $response->getStatusCode(), $name);
+        self::assertNotInstanceOf(PoppyRefusalResponse::class, $response, $name);
+        self::assertSame(['error' => 'temporarily_unavailable', 'error_description' => 'Requests from personal agents cannot be verified right now.'], json_decode((string) $response->getContent(), true), $name);
+        self::assertStringContainsString('no-store', (string) $response->headers->get('Cache-Control'), $name);
+        self::assertFalse($response->headers->has('WWW-Authenticate'), $name);
+        self::assertFalse($response->headers->has('Retry-After'), $name);
+    }
+
+    public function testAnSdkErrorIsAnswered503AndNothingIsRelayed(): void
     {
         if (!PoppyVectors::available()) {
             self::markTestSkipped('sdk-contract not found (set LUMO_SDK_CONTRACT)');
@@ -311,36 +332,42 @@ final class SymfonyRequirePoppySessionTest extends TestCase
             }
             ++$errors;
             $this->fake->queue($case['answer']['status'], PoppyVectors::json('answer_cases', $i, 'answer', 'body'), $case['answer']['headers']);
-            try {
-                $this->kernel()->handle($this->request('orders'), HttpKernelInterface::MAIN_REQUEST, false);
-                self::fail($case['name'] . ' was answered');
-            } catch (LumoAuthError $e) {
-                self::assertSame('LumoAuth\\Error\\' . $case['expect']['error_class'], $e::class, $case['name']);
-            }
+            $response = $this->kernel()->handle($this->request('orders'), HttpKernelInterface::MAIN_REQUEST, false);
+            self::assertUnavailable($response, $case['name']);
+            $description = (string) (PoppyVectors::cases('answer_cases')[$i]['answer']['body']['error_description'] ?? 'no-description');
+            self::assertStringNotContainsString($description, (string) $response->getContent(), $case['name']);
         }
         self::assertSame(count(array_filter(PoppyVectors::cases('answer_cases'), static fn (array $c): bool => $c['expect']['outcome'] === 'error')), $errors);
 
         $this->fake->fail(new FakeTransportException('connection refused'));
-        try {
-            $this->kernel()->handle($this->request('orders'), HttpKernelInterface::MAIN_REQUEST, false);
-            self::fail('a transport failure was answered');
-        } catch (LumoAuthError) {
-        }
+        $response = $this->kernel()->handle($this->request('orders'), HttpKernelInterface::MAIN_REQUEST, false);
+        self::assertUnavailable($response, 'transport failure');
+        self::assertStringNotContainsString('connection refused', (string) $response->getContent());
         self::assertSame([], $this->controller->seen, 'the action never ran');
     }
 
-    public function testSymfonyAnswersAnSdkErrorWithAGeneric500(): void
+    public function testSymfonyAnswersAnSdkErrorWith503AndLogsTheCause(): void
     {
         $this->fake->queue(403, ['error' => 'insufficient_scope', 'error_description' => 'Add the "poppy:verify" scope to this application to let it verify Session headers.']);
         $response = $this->kernel(errorPage: true)->handle($this->request('orders'));
 
-        self::assertSame(500, $response->getStatusCode());
-        self::assertNotInstanceOf(PoppyRefusalResponse::class, $response);
-        self::assertFalse($response->headers->has('WWW-Authenticate'));
+        self::assertUnavailable($response);
         $page = (string) $response->getContent();
         self::assertStringNotContainsString('poppy:verify', $page);
         self::assertStringNotContainsString('insufficient_scope', $page);
         self::assertStringNotContainsString(self::CLIENT_SECRET, $page);
+        self::assertSame([], $this->controller->seen);
+        self::assertNotNull($this->log);
+        self::assertCount(1, $this->log->lines);
+        self::assertStringStartsWith('warning A request of a personal agent could not be verified: ', $this->log->lines[0]);
+        self::assertStringContainsString('poppy:verify', $this->log->lines[0], 'the cause is in the log');
+    }
+
+    public function testSwitchedOffProtocolIsAnswered503(): void
+    {
+        // LumoAuth answers 404 not_found while the organization has the protocol off.
+        $this->fake->queue(404, ['error' => 'not_found']);
+        self::assertUnavailable($this->kernel()->handle($this->request('orders')));
         self::assertSame([], $this->controller->seen);
     }
 

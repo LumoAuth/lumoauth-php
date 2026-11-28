@@ -98,6 +98,47 @@ final class Agents
         return AgentMcpToolDecision::fromArray($body, $serverId, $tool);
     }
 
+    /**
+     * Workload attestation: exchange the workload's OIDC token for a short-lived
+     * access token of the agent. The runtime (GitHub Actions, AWS, Azure, Google
+     * Cloud, Kubernetes, SPIFFE) gives the workload the token, and LumoAuth checks
+     * it against the identity registered on the agent. The request sends no
+     * credential of this client: the OIDC token is the proof. LumoAuth accepts each
+     * OIDC token once, so fetch a new one for every call.
+     *
+     * $scopes asks for fewer values than the agent's capabilities; each must be
+     * covered by a capability, or LumoAuth answers 400 `invalid_scope`.
+     *
+     * @param list<string>|null $scopes
+     * @return array<string, mixed> `access_token`, `token_type`, `expires_in`, `scope`
+     *         (left out when none was issued) and `identity` (`provider`, `subject`, `issuer`, …)
+     *
+     * @throws LumoAuthValidationError before any request for an empty argument, and for an answer without a token
+     * @throws \LumoAuth\Error\LumoAuthAuthenticationError 401 `attestation_rejected` (the same answer for an
+     *         unknown agent, an inactive agent and a token that failed verification)
+     * @throws \LumoAuth\Error\LumoAuthBudgetExceededError 429 `budget_exceeded`
+     */
+    public function attest(string $agentId, string $attestationToken, ?array $scopes = null): array
+    {
+        if (trim($agentId) === '') {
+            throw new LumoAuthValidationError('agentId is required.');
+        }
+        if (trim($attestationToken) === '') {
+            throw new LumoAuthValidationError('attestationToken is required.');
+        }
+        $body = ['attestation_token' => $attestationToken];
+        $values = array_values(array_filter($scopes ?? [], static fn ($s): bool => is_string($s) && $s !== ''));
+        if ($values !== []) {
+            $body['scope'] = implode(' ', $values);
+        }
+        $answer = $this->http->call(Routes::AGENTS_ATTEST, ['agentId' => $agentId], json: $body, auth: false);
+        if (!is_array($answer) || !is_string($answer['access_token'] ?? null)) {
+            throw new LumoAuthValidationError('Unexpected attestation response: no access_token.');
+        }
+
+        return $answer;
+    }
+
     /** @param list<string>|null $capabilities @return array<string, mixed> */
     public function register(string $name, string $clientId, ?string $description = null, ?array $capabilities = null, ?string $jwksUri = null): array
     {
