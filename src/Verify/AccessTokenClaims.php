@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LumoAuth\Verify;
 
 use LumoAuth\Capabilities;
+use LumoAuth\OAuth\AuthorizationDetails;
 
 /** The verified claims of a LumoAuth access token (AccessTokenVerifier::verify()). */
 final class AccessTokenClaims
@@ -78,6 +79,24 @@ final class AccessTokenClaims
     public function actor(): ?string
     {
         return is_string($this->act['sub'] ?? null) ? $this->act['sub'] : null;
+    }
+
+    /**
+     * The RFC 9396 `authorization_details` that the token grants (the top-level claim,
+     * RFC 9396 section 9.1; also `permissions.authorization_details`, where LumoAuth puts
+     * JIT approvals): objects with a string `type`, every other member kept. Empty when
+     * the token grants none.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function authorizationDetails(): array
+    {
+        $entries = AuthorizationDetails::of($this->claims);
+        if (is_array($this->claims['permissions'] ?? null)) {
+            $entries = array_merge($entries, AuthorizationDetails::entries($this->claims['permissions']['authorization_details'] ?? null));
+        }
+
+        return $entries;
     }
 
     /** `cnf.jkt` of a DPoP-bound token, else null. */

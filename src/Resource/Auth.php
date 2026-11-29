@@ -15,6 +15,7 @@ use LumoAuth\Jose\Base64Url;
 use LumoAuth\Jose\Jwk;
 use LumoAuth\Jose\Jws;
 use LumoAuth\Jose\SigningKey;
+use LumoAuth\OAuth\AuthorizationDetails;
 use LumoAuth\OAuth\BackchannelAuthorization;
 use LumoAuth\OAuth\ClientAttestation;
 use LumoAuth\OAuth\ClientAuth;
@@ -89,7 +90,16 @@ final class Auth
         $this->clock = $clock === null ? static fn (): float => microtime(true) : \Closure::fromCallable($clock);
     }
 
-    /** @param array<string, string>|null $extra */
+    /**
+     * The address of the authorization code flow. $authorizationDetails (RFC 9396) asks
+     * for fine-grained permissions: a list of objects, each with a `type`; it travels as
+     * a JSON string in the `authorization_details` parameter.
+     *
+     * @param array<string, string>|null $extra
+     * @param list<array<string, mixed>>|null $authorizationDetails
+     *
+     * @throws LumoAuthValidationError when $authorizationDetails is not a list of objects with a `type`
+     */
     public function authorizationUrl(
         string $clientId,
         string $redirectUri,
@@ -101,6 +111,7 @@ final class Auth
         ?string $prompt = null,
         ?string $accessType = null,
         ?array $extra = null,
+        ?array $authorizationDetails = null,
     ): string {
         $params = ['response_type' => $responseType, 'client_id' => $clientId, 'redirect_uri' => $redirectUri, 'scope' => $scope];
         if ($state !== null) {
@@ -119,6 +130,7 @@ final class Auth
         if ($extra) {
             $params = array_merge($params, $extra);
         }
+        self::putAuthorizationDetails($params, $authorizationDetails);
 
         return $this->http->url(Routes::OAUTH_AUTHORIZE) . '?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
     }
@@ -130,10 +142,11 @@ final class Auth
      *
      * @return array<string, mixed>
      */
-    public function exchangeCode(string $code, string $redirectUri, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?string $codeVerifier = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null): array
+    public function exchangeCode(string $code, string $redirectUri, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?string $codeVerifier = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null, ?array $authorizationDetails = null): array
     {
         $data = ['grant_type' => 'authorization_code', 'code' => $code, 'redirect_uri' => $redirectUri];
         $after = $codeVerifier ? ['code_verifier' => $codeVerifier] : [];
+        self::putTokenAuthorizationDetails($after, $authorizationDetails);
         if ($clientAuth !== null) {
             if ($clientSecret) {
                 throw new LumoAuthValidationError('Pass clientSecret or clientAuth, not both.');
@@ -155,13 +168,17 @@ final class Auth
     /**
      * Refresh tokens. A client with a key passes $clientAuth instead of $clientSecret;
      * a DPoP-bound refresh token needs a proof of the same key ($dpop).
+     * $authorizationDetails (RFC 9396) asks for a part of what the grant holds: a subset
+     * of its entries, `[]` for none; leave it out for the whole grant. A wider request is
+     * refused with `invalid_authorization_details`. exchangeCode() takes it too.
      *
      * @param list<string>|null $scopes @return array<string, mixed>
      */
-    public function refreshToken(string $refreshToken, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?array $scopes = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null): array
+    public function refreshToken(string $refreshToken, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?array $scopes = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null, ?array $authorizationDetails = null): array
     {
         $data = ['grant_type' => 'refresh_token', 'refresh_token' => $refreshToken];
         $after = $scopes ? ['scope' => implode(' ', $scopes)] : [];
+        self::putTokenAuthorizationDetails($after, $authorizationDetails);
         if ($clientAuth !== null) {
             if ($clientSecret) {
                 throw new LumoAuthValidationError('Pass clientSecret or clientAuth, not both.');
@@ -358,9 +375,13 @@ final class Auth
      * A public client sends its client ID only; a confidential client authenticates as
      * at the token endpoint. The application needs the device code grant.
      *
+     * $authorizationDetails (RFC 9396): a list of objects, each with a `type`, sent as a
+     * JSON string.
+     *
      * @param list<string>|string|null $scopes
+     * @param list<array<string, mixed>>|null $authorizationDetails
      */
-    public function deviceAuthorization(array|string|null $scopes = null, ?string $resource = null, ?ClientAuth $clientAuth = null, ?string $clientId = null): DeviceAuthorization
+    public function deviceAuthorization(array|string|null $scopes = null, ?string $resource = null, ?ClientAuth $clientAuth = null, ?string $clientId = null, ?array $authorizationDetails = null): DeviceAuthorization
     {
         $form = [];
         $scope = self::scopeString($scopes);
@@ -370,6 +391,7 @@ final class Auth
         if ($resource !== null && $resource !== '') {
             $form['resource'] = $resource;
         }
+        self::putAuthorizationDetails($form, $authorizationDetails);
         $auth = $this->resolveClientAuth($clientAuth, $clientId, 'deviceAuthorization()');
         return DeviceAuthorization::fromArray($this->authenticatedCall(Routes::OAUTH_DEVICE_AUTHORIZATION, $form, $auth));
     }
@@ -424,19 +446,35 @@ final class Auth
      * $params may hold a signed request object instead (`['request' => $jwt]`, see
      * createRequestObject()). $dpop binds the code to a DPoP key.
      *
-     * @param array<string, string|int> $params
+     * $authorizationDetails (RFC 9396), or a list under `$params['authorization_details']`,
+     * is sent as a JSON string. With a signed `request`, put it in the request object
+     * (createRequestObject()) instead.
+     *
+     * @param array<string, mixed> $params
+     * @param list<array<string, mixed>>|null $authorizationDetails
      */
-    public function pushAuthorizationRequest(array $params, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null): PushedAuthorizationRequest
+    public function pushAuthorizationRequest(array $params, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null, ?array $authorizationDetails = null): PushedAuthorizationRequest
     {
         if (isset($params['request_uri'])) {
             throw new LumoAuthValidationError('A pushed authorization request cannot carry request_uri (RFC 9126 section 2.1).');
         }
+        if (is_array($params['authorization_details'] ?? null)) {
+            if ($authorizationDetails !== null) {
+                throw new LumoAuthValidationError('Pass authorization_details once: in $params or as authorizationDetails.');
+            }
+            $authorizationDetails = $params['authorization_details'];
+            unset($params['authorization_details']);
+        }
         $form = [];
         foreach ($params as $name => $value) {
+            if (is_array($value) || is_object($value)) {
+                throw new LumoAuthValidationError(sprintf('The parameter "%s" must be a string or a number.', (string) $name));
+            }
             if ($value !== null && $value !== '') {
                 $form[(string) $name] = (string) $value;
             }
         }
+        self::putAuthorizationDetails($form, $authorizationDetails);
         if (!isset($form['request']) && !isset($form['response_type'])) {
             $form['response_type'] = 'code';
         }
@@ -542,7 +580,9 @@ final class Auth
      * cannot introspect.
      *
      * @param string|null $tokenTypeHint `access_token` or `refresh_token`
-     * @return array<string, mixed> the RFC 7662 answer: `active`, and for an active token `sub`, `scope`, `client_id`, `exp`, …
+     * @return array<string, mixed> the RFC 7662 answer: `active`, and for an active token `sub`, `scope`, `client_id`, `exp`,
+     *         `authorization_details` (RFC 9396) when the token carries them, … Read the details with
+     *         `AuthorizationDetails::of($answer)`.
      */
     public function introspect(#[\SensitiveParameter] string $token, ?string $tokenTypeHint = null, ?ClientAuth $clientAuth = null): array
     {
@@ -621,11 +661,15 @@ final class Auth
      * or as the `request` parameter. Register the key's public part on the application
      * (and RS*, PS* or ES* as its algorithm: LumoAuth does not take EdDSA here).
      *
+     * $authorizationDetails (RFC 9396), or a list under `$params['authorization_details']`,
+     * becomes the JSON array claim `authorization_details`.
+     *
      * @param array<string, mixed> $params the authorize parameters (`response_type` defaults to `code`)
      * @param string|null $clientId defaults to $params['client_id'], then to the client's configured ID
      * @param int $lifetime seconds until `exp`, 1 to 600
+     * @param list<array<string, mixed>>|null $authorizationDetails
      */
-    public function createRequestObject(array $params, SigningKey $key, ?string $clientId = null, int $lifetime = 300, ?int $now = null): string
+    public function createRequestObject(array $params, SigningKey $key, ?string $clientId = null, int $lifetime = 300, ?int $now = null, ?array $authorizationDetails = null): string
     {
         $clientId ??= is_string($params['client_id'] ?? null) ? $params['client_id'] : $this->clientId;
         if ($clientId === null || $clientId === '') {
@@ -642,8 +686,23 @@ final class Auth
                 throw new LumoAuthValidationError(sprintf('"%s" is set by createRequestObject() and cannot be a parameter.', $reserved));
             }
         }
+        if (array_key_exists('authorization_details', $params)) {
+            if ($authorizationDetails !== null) {
+                throw new LumoAuthValidationError('Pass authorization_details once: in $params or as authorizationDetails.');
+            }
+            $given = $params['authorization_details'];
+            $authorizationDetails = is_string($given) ? json_decode($given, true) : $given;
+            if (!is_array($authorizationDetails)) {
+                throw new LumoAuthValidationError('authorization_details must be a list of objects (or its JSON).');
+            }
+            unset($params['authorization_details']);
+        }
         $now ??= (int) ($this->clock)();
         $claims = ['response_type' => 'code'] + $params;
+        if ($authorizationDetails !== null && $authorizationDetails !== []) {
+            // A JSON array claim inside a request object (RFC 9396 section 3, RFC 9101).
+            $claims['authorization_details'] = AuthorizationDetails::assertValid($authorizationDetails);
+        }
         $claims['client_id'] = $clientId;
         $claims += [
             'iss' => $clientId,
@@ -831,6 +890,44 @@ final class Auth
             fn (string $url): mixed => $this->http->request('GET', $url, auth: false),
             $this->http->baseUrl() . $this->http->orgPath(''),
         );
+    }
+
+    /**
+     * Put RFC 9396 details into a query or form parameter (a JSON string). An
+     * `authorization_details` list given through $extra is serialized too.
+     *
+     * @param array<string, mixed> $params
+     * @param list<array<string, mixed>>|null $details
+     */
+    private static function putAuthorizationDetails(array &$params, ?array $details): void
+    {
+        if (is_array($params['authorization_details'] ?? null)) {
+            if ($details !== null) {
+                throw new LumoAuthValidationError('Pass authorization_details once.');
+            }
+            $details = $params['authorization_details'];
+            unset($params['authorization_details']);
+        }
+        if ($details !== null && $details !== []) {
+            if (isset($params['authorization_details'])) {
+                throw new LumoAuthValidationError('Pass authorization_details once.');
+            }
+            $params['authorization_details'] = AuthorizationDetails::toJson($details);
+        }
+    }
+
+    /**
+     * RFC 9396 details of a token request: null leaves the parameter out (the whole
+     * grant), `[]` sends `[]` (none), a list sends that subset.
+     *
+     * @param array<string, string> $form
+     * @param list<array<string, mixed>>|null $details
+     */
+    private static function putTokenAuthorizationDetails(array &$form, ?array $details): void
+    {
+        if ($details !== null) {
+            $form['authorization_details'] = $details === [] ? '[]' : AuthorizationDetails::toJson($details);
+        }
     }
 
     /** @param list<string>|string|null $scopes */

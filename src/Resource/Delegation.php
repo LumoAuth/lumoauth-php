@@ -31,16 +31,18 @@ final class Delegation
      * application); add `offline_access` to $scopes for a refresh token, which revoke()
      * needs. Without scopes it asks for `documents:read`. Without $codeChallenge the URL
      * carries `prompt=consent` and `access_type=offline`, as in earlier releases.
+     * $authorizationDetails (RFC 9396) asks for fine-grained permissions as well.
      *
      * @param list<string>|null $scopes
+     * @param list<array<string, mixed>>|null $authorizationDetails
      */
-    public function consentUrl(string $clientId, string $redirectUri, ?array $scopes = null, ?string $state = null, ?string $codeChallenge = null): string
+    public function consentUrl(string $clientId, string $redirectUri, ?array $scopes = null, ?string $state = null, ?string $codeChallenge = null, ?array $authorizationDetails = null): string
     {
         if ($codeChallenge !== null && $codeChallenge !== '') {
-            return $this->auth->authorizationUrl($clientId, $redirectUri, implode(' ', $scopes ?: ['documents:read']), $state, codeChallenge: $codeChallenge, codeChallengeMethod: 'S256');
+            return $this->auth->authorizationUrl($clientId, $redirectUri, implode(' ', $scopes ?: ['documents:read']), $state, codeChallenge: $codeChallenge, codeChallengeMethod: 'S256', authorizationDetails: $authorizationDetails);
         }
 
-        return $this->auth->authorizationUrl($clientId, $redirectUri, implode(' ', $scopes ?: ['documents:read']), $state, prompt: 'consent', accessType: 'offline');
+        return $this->auth->authorizationUrl($clientId, $redirectUri, implode(' ', $scopes ?: ['documents:read']), $state, prompt: 'consent', accessType: 'offline', authorizationDetails: $authorizationDetails);
     }
 
     /**
