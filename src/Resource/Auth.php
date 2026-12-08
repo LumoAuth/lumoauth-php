@@ -21,6 +21,7 @@ use LumoAuth\OAuth\ClientAttestation;
 use LumoAuth\OAuth\ClientAuth;
 use LumoAuth\OAuth\DeviceAuthorization;
 use LumoAuth\OAuth\PushedAuthorizationRequest;
+use LumoAuth\OAuth\WorkloadGrant;
 use LumoAuth\Routes;
 use LumoAuth\Verify\JwksCache;
 
@@ -28,8 +29,9 @@ use LumoAuth\Verify\JwksCache;
  * OAuth 2.1 / OIDC: authorization URL, token-endpoint grants, revocation, userinfo,
  * the device authorization grant (RFC 8628), pushed authorization requests (RFC 9126),
  * CIBA for an application, introspection (RFC 7662), dynamic client registration
- * (RFC 7591 / 7592), signed request objects (RFC 9101), JARM response verification and
- * attestation-based client authentication.
+ * (RFC 7591 / 7592), signed request objects (RFC 9101), JARM response verification,
+ * attestation-based client authentication and the Workload Authorization Grant
+ * (requestWorkloadGrant(), redeemWorkloadGrant()).
  *
  * The calls that authenticate an application take a ClientAuth. Without one they use
  * the client ID and secret that the LumoAuth client was created with (HTTP Basic), or
@@ -63,6 +65,20 @@ final class Auth
     public const JWT_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:jwt';
     public const ID_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:id_token';
     public const REFRESH_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:refresh_token';
+    /**
+     * Workload Authorization Grant (draft-carleton-workload-authz-grant-02;
+     * sdk-contract/vectors/workload-grant.json). WORKLOAD_GRANT_TOKEN_TYPE is the
+     * `requested_token_type` that asks LumoAuth for a grant, and the `issued_token_type`
+     * of the answer; it is never a subject or actor token type. JWT_BEARER_GRANT is the
+     * `grant_type` that presents a grant at a token endpoint (RFC 7523).
+     * WORKLOAD_GRANT_ASSERTION_TYPE is the `typ` header of a grant, and
+     * WORKLOAD_GRANT_PROFILE the value that an authorization server lists in
+     * `authorization_grant_profiles_supported` when it accepts grants.
+     */
+    public const JWT_BEARER_GRANT = 'urn:ietf:params:oauth:grant-type:jwt-bearer';
+    public const WORKLOAD_GRANT_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:wag';
+    public const WORKLOAD_GRANT_ASSERTION_TYPE = 'oauth-wag+jwt';
+    public const WORKLOAD_GRANT_PROFILE = 'urn:ietf:params:oauth:grant-profile:wag';
 
     /** @var \Closure(float): void */
     private readonly \Closure $sleep;
@@ -335,6 +351,150 @@ final class Auth
 
         // LumoAuth reads the Basic credentials as they are (client IDs and secrets are URL-safe).
         return ['Authorization' => 'Basic ' . base64_encode($clientId . ':' . $clientSecret)];
+    }
+
+    // ── Workload Authorization Grant (draft-carleton-workload-authz-grant-02) ──
+
+    /**
+     * Ask LumoAuth for a Workload Authorization Grant for an agent. The organization is
+     * the agent's platform and LumoAuth its Workload Identity Provider: the answer is a
+     * short-lived signed statement that names the agent at one other authorization
+     * server. The agent presents it there (redeemWorkloadGrant()) and gets an access
+     * token from that server.
+     *
+     *     $grant = $lumo->auth->requestWorkloadGrant($agentAccessToken, 'https://auth.tickets.example');
+     *     $token = $lumo->auth->redeemWorkloadGrant($grant, 'https://tickets.example/mcp', tokenEndpoint: 'https://auth.tickets.example/oauth/token');
+     *
+     * $subjectToken is the agent's own access token. It is the credential of this call,
+     * so no client authentication is sent. $audience is the issuer identifier of the
+     * other authorization server, exactly as an administrator listed it under Agents ›
+     * Agent platforms: it is sent as given, and a trailing slash counts. $scopes asks
+     * for some of the scopes that the organization lists for that server; without it
+     * the grant carries all of them.
+     *
+     * Pass $dpop when the agent's token is DPoP-bound. LumoAuthAgent::requestWorkloadGrant()
+     * does all of this with the agent's own token.
+     *
+     * @param list<string>|string|null $scopes sent as one value, in the given order
+     *
+     * @throws LumoAuthValidationError before any request for an empty token or audience, and for an answer that is not a grant
+     * @throws LumoAuthApiError when LumoAuth refuses: `invalid_target` (the server is not listed, or the agent is
+     *                          not named for it), `invalid_scope`, `invalid_grant`, `budget_exceeded`
+     */
+    public function requestWorkloadGrant(
+        #[\SensitiveParameter]
+        string $subjectToken,
+        string $audience,
+        array|string|null $scopes = null,
+        string $subjectTokenType = self::ACCESS_TOKEN_TYPE,
+        ?DpopProofSigner $dpop = null,
+    ): WorkloadGrant {
+        if ($subjectToken === '') {
+            throw new LumoAuthValidationError("subjectToken is required: the agent's own access token.");
+        }
+        if ($audience === '') {
+            throw new LumoAuthValidationError('audience is required: the issuer identifier of the authorization server.');
+        }
+        $data = [
+            'grant_type' => self::TOKEN_EXCHANGE_GRANT,
+            'requested_token_type' => self::WORKLOAD_GRANT_TOKEN_TYPE,
+            'audience' => $audience,
+            'subject_token' => $subjectToken,
+            'subject_token_type' => $subjectTokenType,
+        ];
+        $scope = self::scopeString($scopes);
+        if ($scope !== null) {
+            $data['scope'] = $scope;
+        }
+        $answer = $this->tokenRequest($data, [], $dpop);
+        $grant = $answer['access_token'] ?? null;
+        if (!is_string($grant) || $grant === '' || ($answer['issued_token_type'] ?? null) !== self::WORKLOAD_GRANT_TOKEN_TYPE) {
+            // Never a grant, and never the answer in the message: it may hold a credential.
+            throw new LumoAuthValidationError('Unexpected answer to a Workload Authorization Grant request: no grant of type ' . self::WORKLOAD_GRANT_TOKEN_TYPE . '.');
+        }
+        $expiresIn = $answer['expires_in'] ?? null;
+
+        return new WorkloadGrant(
+            $grant,
+            // A JSON number; one that no int can hold (1e400) is not a lifetime.
+            is_int($expiresIn) || (is_float($expiresIn) && abs($expiresIn) < 1e15) ? (int) $expiresIn : null,
+            is_string($answer['scope'] ?? null) ? $answer['scope'] : null,
+            $audience,
+        );
+    }
+
+    /**
+     * Present a Workload Authorization Grant and get an access token.
+     *
+     * $assertion is the grant: the string, or the WorkloadGrant from
+     * requestWorkloadGrant(). $resource (RFC 8707) is the one API or MCP server that the
+     * token is for. $scopes narrows what the authorization server would give.
+     *
+     * Without $tokenEndpoint the grant goes to the token endpoint of the organization
+     * that this client is configured for: use that when the organization registered the
+     * agent's platform. With $tokenEndpoint it goes to that URL and nowhere else: the
+     * token endpoint of the authorization server that the grant was requested for. The
+     * URL must be absolute `https` (`http` only for localhost, 127.0.0.1 and [::1])
+     * without a fragment. A redirect is an error (LumoAuthApiError), not a second
+     * request with the grant.
+     *
+     * The grant is the only credential of this call. No client authentication, API key
+     * or bearer token is sent. $dpop binds the issued token to the signer's key. A grant
+     * can be used once, and the answer never holds a refresh token: request a new grant
+     * when the access token expires.
+     *
+     * @param list<string>|string|null $scopes sent as one value, in the given order
+     * @return array<string, mixed> the token response: `access_token`, `token_type`, `expires_in`, `scope`
+     *
+     * @throws LumoAuthValidationError before any request for an empty grant or resource, and for a $tokenEndpoint that is not acceptable
+     * @throws LumoAuthApiError when the authorization server refuses the grant
+     */
+    public function redeemWorkloadGrant(
+        #[\SensitiveParameter]
+        WorkloadGrant|string $assertion,
+        string $resource,
+        array|string|null $scopes = null,
+        ?DpopProofSigner $dpop = null,
+        ?string $tokenEndpoint = null,
+    ): array {
+        $grant = $assertion instanceof WorkloadGrant ? $assertion->grant : $assertion;
+        if ($grant === '') {
+            throw new LumoAuthValidationError('assertion is required: the Workload Authorization Grant.');
+        }
+        if ($resource === '') {
+            throw new LumoAuthValidationError('resource is required: the one API or MCP server that the token is for.');
+        }
+        $data = ['grant_type' => self::JWT_BEARER_GRANT, 'assertion' => $grant, 'resource' => $resource];
+        $scope = self::scopeString($scopes);
+        if ($scope !== null) {
+            $data['scope'] = $scope;
+        }
+        if ($tokenEndpoint === null) {
+            return $this->tokenRequest($data, [], $dpop);
+        }
+
+        // Another authorization server: this URL and no other. The transport never
+        // follows a redirect, and no credential of the client is added.
+        return (array) $this->http->request('POST', self::externalTokenEndpoint($tokenEndpoint), form: $data, auth: false, dpop: $dpop);
+    }
+
+    /**
+     * Check a token endpoint that the caller names for a grant. A grant is a credential,
+     * so it goes only to an absolute https URL (http for localhost, 127.0.0.1 and [::1])
+     * without a fragment, white space or control characters.
+     */
+    private static function externalTokenEndpoint(string $url): string
+    {
+        // The scheme in lower case: the HTTP layer takes any other text for a path of the organization's host.
+        $parts = preg_match('#^https?://#', $url) === 1 && preg_match('/[\x00-\x20\x7f#]/', $url) !== 1 ? parse_url($url) : false;
+        $scheme = is_array($parts) ? strtolower((string) ($parts['scheme'] ?? '')) : '';
+        $host = is_array($parts) ? strtolower((string) ($parts['host'] ?? '')) : '';
+        $userInfo = is_array($parts) && (isset($parts['user']) || isset($parts['pass']));
+        if ($host === '' || $userInfo || !in_array($scheme, ['https', 'http'], true) || ($scheme === 'http' && !in_array($host, ['localhost', '127.0.0.1', '[::1]'], true))) {
+            throw new LumoAuthValidationError('tokenEndpoint must be an absolute https:// URL, written with a lower-case scheme, without a fragment and without user information (http:// only for localhost, 127.0.0.1 and [::1]).');
+        }
+
+        return $url;
     }
 
     public function revoke(string $token, ?string $tokenTypeHint = null, ?string $clientId = null, ?string $clientSecret = null): mixed

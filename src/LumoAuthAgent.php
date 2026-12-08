@@ -6,9 +6,11 @@ namespace LumoAuth;
 
 use LumoAuth\Dpop\DpopProofSigner;
 use LumoAuth\Error\LumoAuthConfigError;
+use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Jose\SigningKey;
 use LumoAuth\OAuth\ClientAssertionSigner;
 use LumoAuth\OAuth\ClientAuth;
+use LumoAuth\OAuth\WorkloadGrant;
 use LumoAuth\Resource\AgentMcpToolDecision;
 use LumoAuth\Resource\Agents;
 use LumoAuth\Resource\Approvals;
@@ -246,6 +248,61 @@ final class LumoAuthAgent
     public function getMcpToken(string $resource): array
     {
         return $this->lumo->mcp->exchange($resource, $this->accessToken(), $this->dpop);
+    }
+
+    /**
+     * Ask LumoAuth for a Workload Authorization Grant that names this agent at another
+     * authorization server. The organization lists that server under Agents › Agent
+     * platforms and names the agents that get a grant for it. Present the grant at the
+     * server's token endpoint to get an access token there:
+     *
+     *     $grant = $agent->requestWorkloadGrant('https://auth.tickets.example');
+     *     $token = $agent->redeemWorkloadGrant($grant, 'https://tickets.example/mcp', tokenEndpoint: 'https://auth.tickets.example/oauth/token');
+     *
+     * The agent signs in first when it holds no token. Use the token that authenticate()
+     * gets without scopes: LumoAuth refuses a scope-narrowed agent token here. A grant
+     * is valid for minutes and is used once, so request one each time a token is needed.
+     * When the agent's token is DPoP-bound, the request carries a proof of its key.
+     *
+     * @param string $audience the issuer identifier of the other authorization server, exactly as it is listed (a trailing slash counts)
+     * @param list<string>|string|null $scopes some of the scopes that are listed for that server; without it the grant carries all of them
+     *
+     * @throws LumoAuthValidationError before any request for an empty $audience, and for an answer that is not a grant
+     * @throws \LumoAuth\Error\LumoAuthApiError when the agent cannot sign in, or LumoAuth refuses (`invalid_target`, `invalid_scope`, `invalid_grant`, `budget_exceeded`)
+     */
+    public function requestWorkloadGrant(string $audience, array|string|null $scopes = null): WorkloadGrant
+    {
+        if ($audience === '') {
+            throw new LumoAuthValidationError('audience is required: the issuer identifier of the authorization server.');
+        }
+        // Signs in when needed, which also sets the token type.
+        $token = $this->accessToken();
+        // A DPoP-bound agent token is accepted only with a proof of its key.
+        $dpop = $this->dpop !== null && strcasecmp($this->tokenType, DpopProofSigner::SCHEME) === 0 ? $this->dpop : null;
+
+        return $this->lumo->auth->requestWorkloadGrant($token, $audience, $scopes, dpop: $dpop);
+    }
+
+    /**
+     * Present a Workload Authorization Grant at a token endpoint and get an access token
+     * for $resource: the same call as Auth::redeemWorkloadGrant(). The grant is the only
+     * credential, so the agent's own token and secret are not sent. When the agent was
+     * created with `dpop`, the request carries a DPoP proof and the issued token is
+     * bound to the agent's key: check `token_type` in the answer, and send the token
+     * with dpopHeaders() when it is `DPoP`.
+     *
+     * @param WorkloadGrant|string $assertion the grant from requestWorkloadGrant()
+     * @param string $resource the one API or MCP server that the token is for (RFC 8707)
+     * @param list<string>|string|null $scopes narrows what the authorization server would give
+     * @param string|null $tokenEndpoint the token endpoint of the authorization server that the grant is for (absolute https);
+     *                                   without it, the token endpoint of this agent's own organization
+     * @return array<string, mixed> the token response: `access_token`, `token_type`, `expires_in`, `scope`; never a refresh token
+     *
+     * @throws LumoAuthValidationError before any request for an empty grant or resource, and for a $tokenEndpoint that is not acceptable
+     */
+    public function redeemWorkloadGrant(#[\SensitiveParameter] WorkloadGrant|string $assertion, string $resource, array|string|null $scopes = null, ?string $tokenEndpoint = null): array
+    {
+        return $this->lumo->auth->redeemWorkloadGrant($assertion, $resource, $scopes, $this->dpop, $tokenEndpoint);
     }
 
     /** @return list<array<string, mixed>> the token vault connections that this agent may use */
