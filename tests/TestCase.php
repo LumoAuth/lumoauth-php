@@ -25,4 +25,16 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
 
         return new LumoAuth(apiKey: $apiKey, baseUrl: $baseUrl, orgId: $orgId, tokenProvider: $tokenProvider, httpClient: $this->fake, requestFactory: $factory, streamFactory: $factory, clientId: $clientId, clientSecret: $clientSecret, customDomain: $customDomain);
     }
+
+    /** For a test that needs a real Laravel: skipped on PHP 8.1, which no supported Laravel runs on. */
+    protected function needLaravel(): void
+    {
+        if (class_exists(\Illuminate\Foundation\Application::class) && class_exists(\Illuminate\Routing\Router::class)) {
+            return;
+        }
+        if (PHP_VERSION_ID < 80200) {
+            self::markTestSkipped('Laravel cannot be installed on PHP ' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . ': the supported versions, Laravel 12 and 13, need PHP 8.2 or later.');
+        }
+        self::fail('laravel/framework is not installed. Run composer install.');
+    }
 }

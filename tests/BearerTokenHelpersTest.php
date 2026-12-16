@@ -133,6 +133,7 @@ final class BearerTokenHelpersTest extends TestCase
 
     private function laravel(?string $audience = null): Application
     {
+        $this->needLaravel();
         $app = new Application(sys_get_temp_dir() . '/lumoauth-laravel-test');
         $app->instance('config', new Repository([
             'app' => ['debug' => false],
@@ -232,6 +233,7 @@ final class BearerTokenHelpersTest extends TestCase
 
     public function testLaravelKeepsTheKeysInItsCache(): void
     {
+        $this->needLaravel();
         $cache = new \Illuminate\Cache\Repository(new \Illuminate\Cache\ArrayStore());
         $manager = new class ($cache) {
             public function __construct(private readonly \Illuminate\Cache\Repository $cache)
@@ -355,6 +357,34 @@ final class BearerTokenHelpersTest extends TestCase
         $badge = $handler->getUserBadgeFrom('opaque-token');
         self::assertSame('maya@example.com', $badge->getAttributes()['email']);
         self::assertStringEndsWith('/oauth/userinfo', (string) $this->fake->last()->getUri());
+    }
+
+    public function testSymfonyHandlerAnswers503WhenTheTokenCannotBeChecked(): void
+    {
+        $down = new FakeTransportException('connection refused by auth.acme.test');
+        $cases = [
+            'the keys cannot be read' => [self::API, fn () => $this->fake->fail($down)->fail($down)],
+            'LumoAuth is unreachable' => [null, fn () => $this->fake->fail($down)],
+            'LumoAuth answers 500' => [null, fn () => $this->fake->queue(500, ['error' => 'server_error'])],
+            'LumoAuth answers 429' => [null, fn () => $this->fake->queue(429, ['error' => 'slow_down'])],
+        ];
+        foreach ($cases as $name => [$audience, $arrange]) {
+            $arrange();
+            try {
+                (new LumoAuthAccessTokenHandler($this->client(), 'sub', $audience))->getUserBadgeFrom(self::signed(['aud' => self::API]));
+                self::fail("$name: the token was accepted");
+            } catch (\Symfony\Component\HttpKernel\Exception\ServiceUnavailableHttpException $e) {
+                self::assertSame(503, $e->getStatusCode(), $name);
+                self::assertSame('The access token cannot be checked right now.', $e->getMessage(), $name);
+                self::assertSame('no-store', $e->getHeaders()['Cache-Control'], $name);
+                self::assertInstanceOf(\LumoAuth\Error\LumoAuthError::class, $e->getPrevious(), $name);
+            }
+        }
+
+        // A refused token stays a 401.
+        $this->fake->queue(401, ['error' => 'invalid_token']);
+        $this->expectException(BadCredentialsException::class);
+        (new LumoAuthAccessTokenHandler($this->client(), 'sub'))->getUserBadgeFrom('expired');
     }
 
     public function testSymfonyUserProviderBuildsATokenUser(): void

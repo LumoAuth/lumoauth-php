@@ -36,7 +36,7 @@ use Symfony\Component\HttpFoundation\Response;
  *
  * The first two tests need no framework. The others run the middleware through a
  * real Laravel application, router and service provider. Laravel is a dev
- * dependency of this monorepo. Laravel 11 and 12 need PHP 8.2, so on PHP 8.1 the
+ * dependency of this monorepo. Laravel 12 needs PHP 8.2, so on PHP 8.1 the
  * dependency is removed before the installation, and those tests skip there.
  */
 final class LaravelRequirePoppySessionTest extends TestCase
@@ -98,17 +98,6 @@ final class LaravelRequirePoppySessionTest extends TestCase
     }
 
     // ── through a real Laravel application ───────────────────────────────────
-
-    private function needLaravel(): void
-    {
-        if (class_exists(Application::class) && class_exists(Router::class)) {
-            return;
-        }
-        if (PHP_VERSION_ID < 80200) {
-            self::markTestSkipped('Laravel cannot be installed on PHP ' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . ': Laravel 11 and 12 need PHP 8.2, and Composer blocks Laravel 10 because of security advisories.');
-        }
-        self::fail('laravel/framework is not installed. Run composer install.');
-    }
 
     private function lumo(?string $customDomain = null): LumoAuth
     {
