@@ -538,9 +538,22 @@ final class WorkloadGrantTest extends TestCase
 
     public function testTheCredentialsAreNotInAStackTrace(): void
     {
-        if (\PHP_VERSION_ID < 80200 || filter_var(ini_get('zend.exception_ignore_args'), FILTER_VALIDATE_BOOLEAN)) {
-            self::markTestSkipped('#[SensitiveParameter] needs PHP 8.2 and a trace with arguments.');
+        if (\PHP_VERSION_ID < 80200) {
+            self::markTestSkipped('#[SensitiveParameter] needs PHP 8.2.');
         }
+        // A production php.ini turns argument capture off, which would make this test pass vacuously:
+        // turn it on for the test, so the trace really carries the arguments.
+        $ignoreArgs = ini_get('zend.exception_ignore_args');
+        ini_set('zend.exception_ignore_args', '0');
+        try {
+            $this->assertNoCredentialInATrace();
+        } finally {
+            ini_set('zend.exception_ignore_args', (string) $ignoreArgs);
+        }
+    }
+
+    private function assertNoCredentialInATrace(): void
+    {
         $calls = [
             fn () => $this->lumo()->auth->redeemWorkloadGrant(self::GRANT, ''),
             fn () => $this->agent()->redeemWorkloadGrant(self::GRANT, ''),
