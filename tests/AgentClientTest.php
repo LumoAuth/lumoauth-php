@@ -13,6 +13,7 @@ use LumoAuth\Jose\Jwk;
 use LumoAuth\Jose\Jws;
 use LumoAuth\LumoAuthAgent;
 use LumoAuth\OAuth\ClientAssertionSigner;
+use LumoAuth\TraceContext;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use Psr\Http\Message\RequestInterface;
 
@@ -65,11 +66,14 @@ final class AgentClientTest extends TestCase
         self::assertSame(self::API . '/agents/ask', (string) $ask->getUri());
         self::assertSame('Bearer at-1', $ask->getHeaderLine('Authorization'));
         self::assertSame($traceparent, $ask->getHeaderLine('traceparent'));
+        self::assertSame($traceparent, $token->getHeaderLine('traceparent'), 'the sign-in of this call belongs to the same trace');
         self::assertSame(['action' => 'refunds:issue', 'context' => ['amount' => 40]], json_decode((string) $ask->getBody(), true));
         self::assertSame(['refunds:issue'], $agent->tokenScopes());
 
         self::assertFalse($agent->isAllowed('refunds:issue'));
-        self::assertFalse($this->fake->last()->hasHeader('traceparent'));
+        $started = $this->fake->last()->getHeaderLine('traceparent');
+        self::assertMatchesRegularExpression('/^00-[0-9a-f]{32}-[0-9a-f]{16}-00$/', $started, 'the SDK starts a trace when the caller names none');
+        self::assertNotSame(TraceContext::traceIdOf($traceparent), TraceContext::traceIdOf($started));
         self::assertCount(3, $this->fake->requests, 'the token is reused');
 
         $this->now += 241; // 60 s before expiry
@@ -210,9 +214,10 @@ final class AgentClientTest extends TestCase
     public function testCredentialsAreRequired(): void
     {
         foreach ([
+            // A secret without a client ID, and two methods together.
             ['clientId' => '', 'clientSecret' => 'x'],
-            ['clientSecret' => null],
             ['privateKey' => ClientAssertionSigner::generate()],
+            ['apiKey' => 'agk_0123'],
         ] as $i => $options) {
             try {
                 $this->agent($options);
@@ -221,5 +226,66 @@ final class AgentClientTest extends TestCase
             }
         }
         self::assertSame([], $this->fake->requests);
+    }
+
+    public function testAnAgentWithoutACredentialIsRefusedByTheFirstCallThatNeedsAToken(): void
+    {
+        $home = sys_get_temp_dir() . '/lumoauth-none-' . bin2hex(random_bytes(6));
+        // No credential and no stored enrollment: the constructor makes no request and does not throw.
+        $agent = $this->agent(['clientSecret' => null, 'home' => $home]);
+        foreach ([
+            static fn () => $agent->isAllowed('refunds:issue'),
+            static fn () => $agent->authenticate(),
+            static fn () => $agent->accessToken(),
+            static fn () => $agent->requestTransactionToken('USER_ACCESS_TOKEN'),
+            static fn () => $agent->pollUserAuthorization('9d1c5f2e6b'),
+        ] as $i => $call) {
+            try {
+                $call();
+                self::fail("call $i must be refused");
+            } catch (LumoAuthConfigError $e) {
+                // The message names what was looked for and the call that enrolls the machine.
+                foreach (['LUMOAUTH_AGENT_CLIENT_SECRET', 'LUMOAUTH_AGENT_PRIVATE_KEY', 'LUMOAUTH_AGENT_API_KEY', '"default"', $home, 'LumoAuthAgent::enroll('] as $part) {
+                    self::assertStringContainsString($part, $e->getMessage());
+                }
+            }
+        }
+        // The agent never starts an enrollment by itself.
+        self::assertSame([], $this->fake->requests);
+        self::assertDirectoryDoesNotExist($home);
+    }
+
+    public function testTheBudgetCheckFailsClosed(): void
+    {
+        $token = [200, ['access_token' => 'at-1', 'token_type' => 'Bearer', 'expires_in' => 300]];
+        foreach ([
+            [['budget_policy' => ['exhausted' => false]], false],
+            [['budget_policy' => ['exhausted' => true]], true],
+            // An answer that does not say "false" is not read as "there is budget".
+            [['budget_policy' => ['exhausted' => 'false']], true],
+            [['budget_policy' => ['exhausted' => 0]], true],
+            [['budget_policy' => ['max_tokens' => 10]], true],
+            // No budget policy: nothing to exhaust.
+            [['sub' => 'agt_1'], false],
+        ] as $i => [$info, $expected]) {
+            $this->fake->queue(...$token)->queue(200, $info);
+            self::assertSame($expected, $this->agent()->isBudgetExhausted(), "case $i");
+        }
+        $this->fake->queue(...$token)->queue(503, ['error' => 'unavailable']);
+        $this->expectException(\LumoAuth\Error\LumoAuthApiError::class);
+        $this->agent()->isBudgetExhausted();
+    }
+
+    public function testNoSecretIsInADebugOrSerializedForm(): void
+    {
+        $this->fake->queue(200, ['access_token' => 'at-SECRET-1', 'token_type' => 'Bearer', 'expires_in' => 300]);
+        $agent = $this->agent(['clientSecret' => 'agent-SECRET-2']);
+        $agent->authenticate();
+        $dump = print_r($agent, true) . var_export($agent->__debugInfo(), true);
+        self::assertStringNotContainsString('at-SECRET-1', $dump);
+        self::assertStringNotContainsString('agent-SECRET-2', $dump);
+        self::assertStringContainsString('client_secret', $dump);
+        $this->expectException(\LogicException::class);
+        serialize($agent);
     }
 }

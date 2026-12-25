@@ -103,7 +103,7 @@ generated client of `api()` cannot use a custom domain: create a second client w
 |---|---|
 | Organization API key (`lmk_…`) | Permission checks, Zanzibar checks and the generated admin API. ABAC, agent, approval and JIT calls do not accept API keys. |
 | User access token (`tokenProvider`) | Calls made for the signed-in user. Some calls need a scope; see below. |
-| Agent token or agent API key `agk_…` (`tokenProvider`) | The agent calls, permission checks and Zanzibar checks, limited by the agent's capabilities |
+| Agent credential (`LumoAuthAgent`: a stored enrollment, a private key, a client secret or an API key `agk_…`) | The agent calls, permission checks and Zanzibar checks, limited by the agent's capabilities |
 | Client ID and client secret of a confidential application (`clientId`, `clientSecret`) | Only the `poppy` calls, with HTTP Basic. The application needs the `poppy:verify` scope. |
 
 A user access token needs these scopes. The blanket `admin` scope satisfies all of them.
@@ -116,8 +116,8 @@ A user access token needs these scopes. The blanket `admin` scope satisfies all 
 | `jit->pending()` | `jit:approve` |
 | `agents->register()` | `admin:agents:write` |
 
-Asking about a user or agent other than the caller needs the `authz:check` scope or the
-`authz.check` permission. An organization API key can hold `authz:check`. When you sign
+Asking about a user or agent other than the caller needs the `authz:check` scope
+on the access token or the organization API key. When you sign
 users in and list their permissions, request `authz:read` together with `openid profile email`.
 
 ## Namespaces
@@ -128,8 +128,8 @@ users in and list their permissions, request `authz:read` together with `openid 
 | `zanzibar` | `check('document:1', 'viewer', 'user:bob')`, `isOwner(...)`, `expand('document:1', 'viewer')` |
 | `abac` | `isAllowed('document', 'read', 'd1', ['pep' => ['ip' => $ip]])`, `checkBulk([...], $environment)`, `myAttributes()`, `setUserAttribute(...)` |
 | `agents` | `ask('email:send', $ctx)`, `isAllowed(...)`, `me()`, `capabilities()`, `budget()`, `reportUsage($tokens, $costUsd)`, `register(...)`, `authorizeMcpTool($serverId, $tool)` |
-| `approvals` | `require(taskId: …, reason: …, onBehalfOf: …)->isApproved()`, `create()`, `status()`, `wait()` |
-| `jit` | `createTask(...)`, `request($taskId, $authorizationDetails)`, `status($id)`, `token($id)`, `completeTask($taskId)` |
+| `approvals` | `require(taskId: …, reason: …, call: ['name' => …, 'arguments' => …])` (returns only for an approval whose use LumoAuth counted), `requestAndWait(...)->isApproved()`, `redeem($token)`, `create()`, `status()`, `wait()` |
+| `jit` | `createTask(...)`, `request($taskId, $authorizationDetails)`, `status($id)`, `token($id)`, `redeem(token: …)` or `redeem(grantId: …)`, `completeTask($taskId)` |
 | `auth` | `authorizationUrl(...)`, `exchangeCode(...)`, `refreshToken(...)`, `clientCredentials(...)`, `tokenExchange(...)`, `revoke(...)`, `userinfo()` |
 | `delegation` | `exchange($subjectToken, $actorToken, resource: 'https://api.example.com')`, `Delegation::parseActorChain($jwt)` |
 | `mcp` | `getToken('https://mcp.example.com/mcp')`, `authorizeTool(serverId: 'mcp_…', subjectType: 'user', subjectId: $sub, tool: 'search')` |
@@ -235,38 +235,61 @@ has both examples, and the LumoAuth documentation describes the endpoints:
 
 ## Agents
 
-There is no separate agent class. Create a client whose `tokenProvider` returns the
-agent's token:
+`LumoAuthAgent` is the client of an agent. Enroll the machine once from the command
+line, as the user that runs the agent. The call prints a link and a code, and a person
+approves the agent in the portal:
 
 ```php
-$tokens = (new LumoAuth(orgId: 'acme-corp'))->auth->clientCredentials(
-    getenv('AGENT_CLIENT_ID'),
-    getenv('AGENT_CLIENT_SECRET'),
-);
-$agent = new LumoAuth(orgId: 'acme-corp', tokenProvider: fn () => $tokens['access_token']);
+// enroll.php: run it once with `LUMOAUTH_ORG_ID=acme-corp php enroll.php`
+LumoAuth\LumoAuthAgent::enroll(capabilities: ['wires:send']);
+```
 
-if ($agent->agents->isAllowed('email:send')) {
-    $result = $agent->approvals->require(
+The key of the enrollment is a file under `~/.lumoauth`, with mode `0600`. Keep that
+directory outside the web root, or set `LUMOAUTH_HOME` to a directory that the web
+server never serves. After the enrollment the agent gets its access token with the
+stored key, renews the token before it expires, and sends it with every call:
+
+```php
+use LumoAuth\LumoAuthAgent;
+
+$agent = new LumoAuthAgent();   // the enrollment of this machine, or LUMOAUTH_AGENT_* from the environment
+
+if ($agent->isAllowed('wires:send')) {
+    $agent->approvals->require(
         taskId: 'wire-7741',
         reason: 'Wire $4,500 to vendor INV-7741',
         onBehalfOf: 'ada@acme.com',
         impact: 'high',
     );
-    if ($result->isApproved()) {
-        // act
-    }
+    sendWire();   // runs only after the person approved
 }
 ```
 
-`approvals->require()` polls until the person answers or 90 seconds pass. It returns the
-status (`approved`, `denied`, `expired`, or `pending` after a timeout) instead of throwing.
-`$result->approvedBy` is the approver's LumoAuth user ID, or `null` unless approved.
+`isAllowed()` is true only when LumoAuth answered with `allowed` as the boolean `true`.
+`approvals->require()` polls until the person answers or 90 seconds pass, and it returns
+only for an approval. Before it returns it redeems one use of the approval, and
+`$result->redemption` holds LumoAuth's answer. Pass `call:` with the name and the
+arguments of the tool call, and the approval is good for that call only. A denial throws
+`LumoAuthApprovalDeniedError`. An expired request, and a wait that ends first, throw
+`LumoAuthApprovalTimeoutError`. To read the outcome as a value, call `requestAndWait()`,
+test `$result->isApproved()`, and call `redeem()` before the action.
 
 When the person has no enrolled device, LumoAuth sends no push prompt. It emails a plain
 notice and answers 202, or it answers 428 when the email fails. `require()` then throws
 `LumoAuthApprovalNotDeliveredError` with `reason` set to `email_fallback_sent` or
 `no_enrolled_device`. After a 202, `create()` returns `status` `email_fallback_sent` and
 `approval_token` `null`.
+
+An agent that was registered in the portal passes one credential instead:
+`LUMOAUTH_AGENT_CLIENT_ID` with `LUMOAUTH_AGENT_PRIVATE_KEY` or
+`LUMOAUTH_AGENT_CLIENT_SECRET`, or `LUMOAUTH_AGENT_API_KEY`. The
+[full guide](https://github.com/lumoauth/sdk-php#agents) describes enrollment, usage
+tracking (`trackUsage()`), tool-call receipts (`reportToolCalls()`) and a user's
+approval of one action (`requireUserAuthorization()`).
+
+The client sends its credential only to the origin of its base URL or custom domain,
+and it follows no redirect. When you pass your own PSR-18 client, use one that follows
+no redirect either.
 
 ## Errors
 

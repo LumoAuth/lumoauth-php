@@ -37,6 +37,9 @@ use Psr\Http\Message\StreamFactoryInterface;
  *     clientSecret → LUMOAUTH_CLIENT_SECRET
  *     customDomain → LUMOAUTH_CUSTOM_DOMAIN
  *
+ * An explicit argument always wins. LumoAuth\Env lists the earlier names that are
+ * still read when a `LUMOAUTH_` name is not set.
+ *
  * With a custom domain (`customDomain: 'auth.acme.com'`) every request goes to
  * that domain, no path carries `/orgs/{orgId}`, and orgId is not needed. The
  * custom domain wins over baseUrl.
@@ -80,6 +83,10 @@ final class LumoAuth
      * @param string|null $clientId     client ID of the application, for the `poppy` namespace and the client-authenticated `auth` calls
      * @param string|null $clientSecret its client secret (none for a public application)
      * @param string|null $customDomain the organization's own domain, as a host name or an https:// origin
+     * @param (callable(): ?string)|null $traceparentProvider returns the W3C `traceparent` of the work in progress; the SDK
+     *                                  calls it for each request and sends a valid answer (see LumoAuth\TraceContext)
+     * @param (callable(float): void)|null $sleep waits between polls (tests pass a fake)
+     * @param (callable(): float)|null     $clock seconds since the epoch (tests pass a fake)
      *
      * @throws LumoAuthConfigError when $customDomain has a path, a query, a fragment or credentials, or another scheme
      */
@@ -95,13 +102,16 @@ final class LumoAuth
         #[\SensitiveParameter]
         ?string $clientSecret = null,
         ?string $customDomain = null,
+        ?callable $traceparentProvider = null,
+        ?callable $sleep = null,
+        ?callable $clock = null,
     ) {
-        $customDomain = trim((string) $customDomain) !== '' ? $customDomain : self::env('LUMOAUTH_CUSTOM_DOMAIN');
-        $this->orgId = $orgId ?: self::env('LUMOAUTH_ORG_ID');
-        $apiKey = $apiKey ?: self::env('LUMOAUTH_API_KEY');
+        $customDomain = trim((string) $customDomain) !== '' ? $customDomain : Env::get('LUMOAUTH_CUSTOM_DOMAIN');
+        $this->orgId = $orgId ?: Env::get('LUMOAUTH_ORG_ID');
+        $apiKey = $apiKey ?: Env::get('LUMOAUTH_API_KEY');
 
         $this->http = new HttpClient(
-            rtrim($baseUrl ?: (self::env('LUMOAUTH_URL') ?? self::DEFAULT_BASE_URL), '/'),
+            rtrim($baseUrl ?: (Env::get('LUMOAUTH_URL') ?? self::DEFAULT_BASE_URL), '/'),
             $this->orgId,
             $apiKey,
             $tokenProvider,
@@ -109,18 +119,19 @@ final class LumoAuth
             $requestFactory,
             $streamFactory,
             $customDomain,
+            $traceparentProvider,
         );
         $this->customDomain = $this->http->customDomain();
         $this->baseUrl = $this->http->baseUrl();
-        $clientId = $clientId ?: self::env('LUMOAUTH_CLIENT_ID');
-        $clientSecret = $clientSecret ?: self::env('LUMOAUTH_CLIENT_SECRET');
+        $clientId = $clientId ?: Env::get('LUMOAUTH_CLIENT_ID');
+        $clientSecret = $clientSecret ?: Env::get('LUMOAUTH_CLIENT_SECRET');
 
-        $this->auth = new Auth($this->http, $clientId, $clientSecret);
+        $this->auth = new Auth($this->http, $clientId, $clientSecret, $sleep, $clock);
         $this->permissions = new Permissions($this->http);
         $this->zanzibar = new Zanzibar($this->http);
         $this->abac = new Abac($this->http);
-        $this->agents = new Agents($this->http);
-        $this->approvals = new Approvals($this->http);
+        $this->agents = new Agents($this->http, $sleep, $clock);
+        $this->approvals = new Approvals($this->http, $sleep, $clock);
         $this->jit = new Jit($this->http);
         $this->mcp = new Mcp($this->http);
         $this->poppy = new Poppy($this->http, $clientId, $clientSecret);
@@ -182,15 +193,5 @@ final class LumoAuth
         }
 
         return $this->api = $config;
-    }
-
-    private static function env(string $name): ?string
-    {
-        $v = getenv($name);
-        if ($v === false || $v === '') {
-            $v = $_ENV[$name] ?? $_SERVER[$name] ?? null;
-        }
-
-        return is_string($v) && $v !== '' ? $v : null;
     }
 }

@@ -136,6 +136,21 @@ final class ResourcesTest extends TestCase
         self::assertSame([], $this->fake->requests, 'nothing is sent when the contexts differ');
     }
 
+    public function testATaskCanNameItsParentTask(): void
+    {
+        $lumo = $this->client();
+        $this->fake->queue(200, ['task_id' => 'task_child', 'parent_task_id' => 'task_parent'])->queue(200, ['task_id' => 'task_root'])->queue(200, ['task_id' => 'task_x']);
+        $task = $lumo->jit->createTask('Refund order 1042', parentTaskId: 'task_parent');
+        self::assertStringEndsWith('/orgs/acme-corp/api/v1/jit/task', (string) $this->fake->last()->getUri());
+        self::assertSame(['name' => 'Refund order 1042', 'parent_task_id' => 'task_parent'], $this->fake->lastJson());
+        self::assertSame('task_parent', $task['parent_task_id']);
+        // Without a parent the member is not sent, also not as null or as an empty string.
+        $lumo->jit->createTask('Root task');
+        self::assertSame(['name' => 'Root task'], $this->fake->lastJson());
+        $lumo->jit->createTask('Root task', parentTaskId: '');
+        self::assertArrayNotHasKey('parent_task_id', $this->fake->lastJson());
+    }
+
     public function testJitRequestClampsTtlAndBuildsPaths(): void
     {
         $lumo = $this->client();
@@ -158,13 +173,14 @@ final class ResourcesTest extends TestCase
         $approvals = new Approvals($lumo->http(), static function (float $s) use (&$sleeps): void { $sleeps[] = $s; });
         $this->fake->queue(201, ['approval_token' => 'tok1'])
             ->queue(200, ['status' => 'pending'])
-            ->queue(200, ['status' => 'approved', 'approval_token' => 'tok1', 'task_id' => 't1', 'approved_by' => ['user_id' => 42]]);
+            ->queue(200, ['status' => 'approved', 'approval_token' => 'tok1', 'task_id' => 't1', 'approved_by' => ['user_id' => 42]])
+            ->queue(200, ['redeemed' => true, 'use' => 1]);
 
         $result = $approvals->require('t1', 'Deploy to prod', 'alice@acme.test', 'high', pollIntervalS: 0.01);
         self::assertTrue($result->isApproved());
         self::assertSame('42', $result->approvedBy, 'approved_by.user_id as a string');
         self::assertSame([0.01, 0.01], $sleeps);
-        self::assertSame(['task_id' => 't1', 'reason' => 'Deploy to prod', 'impact' => 'high', 'on_behalf_of' => 'alice@acme.test', 'meta' => null], json_decode((string) $this->fake->requests[0]->getBody(), true));
+        self::assertSame(['task_id' => 't1', 'reason' => 'Deploy to prod', 'impact' => 'high', 'on_behalf_of' => 'alice@acme.test'], json_decode((string) $this->fake->requests[0]->getBody(), true));
 
         $this->expectException(LumoAuthValidationError::class);
         $approvals->create('t', 'r', 'u', 'extreme');
@@ -174,10 +190,10 @@ final class ResourcesTest extends TestCase
     {
         $lumo = $this->client();
         $approvals = new Approvals($lumo->http(), static function (float $s): void {});
-        $this->fake->queue(201, ['approval_token' => 'tok1'])->queue(200, ['status' => 'approved', 'approved_by' => 7])
+        $this->fake->queue(201, ['approval_token' => 'tok1'])->queue(200, ['status' => 'approved', 'approved_by' => 7])->queue(200, ['redeemed' => true])
             ->queue(201, ['approval_token' => 'tok2'])->queue(200, ['status' => 'denied', 'approved_by' => null]);
         self::assertSame('7', $approvals->require('t1', 'r', 'u')->approvedBy);
-        self::assertNull($approvals->require('t2', 'r', 'u')->approvedBy);
+        self::assertNull($approvals->requestAndWait('t2', 'r', 'u')->approvedBy);
     }
 
     public function testApprovalCreateReturnsEmailFallbackWithoutToken(): void

@@ -8,6 +8,7 @@ use LumoAuth\Dpop\DpopProofSigner;
 use LumoAuth\Error\LumoAuthApiError;
 use LumoAuth\Error\LumoAuthApprovalDeniedError;
 use LumoAuth\Error\LumoAuthApprovalTimeoutError;
+use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthTokenError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
@@ -20,7 +21,9 @@ use LumoAuth\OAuth\BackchannelAuthorization;
 use LumoAuth\OAuth\ClientAttestation;
 use LumoAuth\OAuth\ClientAuth;
 use LumoAuth\OAuth\DeviceAuthorization;
+use LumoAuth\OAuth\IdentityAssertion;
 use LumoAuth\OAuth\PushedAuthorizationRequest;
+use LumoAuth\OAuth\TransactionToken;
 use LumoAuth\OAuth\WorkloadGrant;
 use LumoAuth\Routes;
 use LumoAuth\Verify\JwksCache;
@@ -79,6 +82,26 @@ final class Auth
     public const WORKLOAD_GRANT_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:wag';
     public const WORKLOAD_GRANT_ASSERTION_TYPE = 'oauth-wag+jwt';
     public const WORKLOAD_GRANT_PROFILE = 'urn:ietf:params:oauth:grant-profile:wag';
+    /**
+     * Transaction tokens (draft-ietf-oauth-transaction-tokens;
+     * sdk-contract/vectors/transaction-tokens.json). TRANSACTION_TOKEN_TYPE is the
+     * `requested_token_type` and the `issued_token_type`; TRANSACTION_TOKEN_TYP is the
+     * `typ` header of a transaction token. Its audience is the issuer followed by
+     * TRANSACTION_TOKEN_AUDIENCE_SUFFIX.
+     */
+    public const TRANSACTION_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:txn_token';
+    public const TRANSACTION_TOKEN_TYP = 'txn_token+jwt';
+    public const TRANSACTION_TOKEN_AUDIENCE_SUFFIX = '/txn';
+    /**
+     * Identity Assertion Authorization Grant (ID-JAG; sdk-contract/vectors/identity-assertion.json).
+     * IDENTITY_ASSERTION_TOKEN_TYPE is the `requested_token_type` and the
+     * `issued_token_type`; IDENTITY_ASSERTION_TYP is the `typ` header of an assertion;
+     * IDENTITY_ASSERTION_PROFILE is what an authorization server lists in
+     * `authorization_grant_profiles_supported` when it accepts assertions.
+     */
+    public const IDENTITY_ASSERTION_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:id-jag';
+    public const IDENTITY_ASSERTION_TYP = 'oauth-id-jag+jwt';
+    public const IDENTITY_ASSERTION_PROFILE = 'urn:ietf:params:oauth:grant-profile:id-jag';
 
     /** @var \Closure(float): void */
     private readonly \Closure $sleep;
@@ -281,6 +304,7 @@ final class Auth
         ?ClientAuth $clientAuth = null,
         ?DpopProofSigner $dpop = null,
     ): array {
+        self::refuseAgentKey($subjectToken, $actorToken);
         $data = ['grant_type' => self::TOKEN_EXCHANGE_GRANT, 'subject_token' => $subjectToken, 'subject_token_type' => $subjectTokenType];
         if ($actorToken) {
             $data['actor_token'] = $actorToken;
@@ -395,6 +419,7 @@ final class Auth
         if ($audience === '') {
             throw new LumoAuthValidationError('audience is required: the issuer identifier of the authorization server.');
         }
+        self::refuseAgentKey($subjectToken);
         $data = [
             'grant_type' => self::TOKEN_EXCHANGE_GRANT,
             'requested_token_type' => self::WORKLOAD_GRANT_TOKEN_TYPE,
@@ -495,6 +520,237 @@ final class Auth
         }
 
         return $url;
+    }
+
+    // ── Transaction tokens (draft-ietf-oauth-transaction-tokens) ─────────
+
+    /**
+     * Exchange the token of an incoming request for a transaction token. The entry
+     * service of a call chain makes this call. The token lasts 300 seconds and carries
+     * the user, the scope, the purpose and the requesting workload to the services
+     * behind it. Each of those services checks it with TransactionTokenVerifier.
+     *
+     *     $txn = $lumo->auth->requestTransactionToken($incomingAccessToken, purpose: 'schedule-meeting', scopes: ['calendar:read']);
+     *     $headers = ['Txn-Token' => $txn->token];
+     *
+     * A transaction token is not an access token: send it in the `Txn-Token` header,
+     * never in `Authorization`. The application authenticates with $clientAuth, or with
+     * the client ID and secret that the LumoAuth client was created with.
+     *
+     * @param string|null $purpose 1 to 64 printable ASCII characters without a space
+     * @param list<string>|string|null $scopes fewer scopes than the subject token holds; without it the token carries all of them
+     * @param string $subjectTokenType ACCESS_TOKEN_TYPE (default), ID_TOKEN_TYPE or JWT_TOKEN_TYPE
+     *
+     * @throws LumoAuthValidationError before any request for an empty token, a refresh token or a purpose that is not valid,
+     *                                 and for an answer that is not a transaction token
+     * @throws LumoAuthConfigError     before any request for a client without a credential
+     * @throws LumoAuthApiError        when LumoAuth refuses: `invalid_request` (the organization has not switched the feature on),
+     *                                 `unauthorized_client`, `invalid_scope`
+     */
+    public function requestTransactionToken(
+        #[\SensitiveParameter]
+        string $subjectToken,
+        ?string $purpose = null,
+        array|string|null $scopes = null,
+        string $subjectTokenType = self::ACCESS_TOKEN_TYPE,
+        ?ClientAuth $clientAuth = null,
+        ?DpopProofSigner $dpop = null,
+    ): TransactionToken {
+        if ($subjectToken === '') {
+            throw new LumoAuthValidationError('subjectToken is required: the token of the incoming request.');
+        }
+        if (!in_array($subjectTokenType, [self::ACCESS_TOKEN_TYPE, self::ID_TOKEN_TYPE, self::JWT_TOKEN_TYPE], true)) {
+            throw new LumoAuthValidationError('The subject of a transaction token is an access token, an ID token or a JWT. A refresh token is not accepted.');
+        }
+        if ($purpose !== null && preg_match('/\A[\x21-\x7E]{1,64}\z/', $purpose) !== 1) {
+            throw new LumoAuthValidationError('purpose is 1 to 64 printable ASCII characters without a space.');
+        }
+        self::refuseAgentKey($subjectToken);
+        $form = [
+            'grant_type' => self::TOKEN_EXCHANGE_GRANT,
+            'subject_token' => $subjectToken,
+            'subject_token_type' => $subjectTokenType,
+            'requested_token_type' => self::TRANSACTION_TOKEN_TYPE,
+        ];
+        if ($purpose !== null) {
+            $form['purpose'] = $purpose;
+        }
+        $scope = self::scopeString(is_string($scopes) ? (preg_split('/\s+/', trim($scopes)) ?: []) : $scopes);
+        if ($scope !== null) {
+            $form['azd'] = json_encode(['scope' => $scope], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        }
+        $answer = $this->authenticatedCall(Routes::OAUTH_TOKEN, $form, $this->clientCredential($clientAuth, 'requestTransactionToken()'), $dpop);
+        $token = is_array($answer) ? ($answer['access_token'] ?? null) : null;
+        if (!is_string($token) || $token === '' || ($answer['issued_token_type'] ?? null) !== self::TRANSACTION_TOKEN_TYPE) {
+            // Never the answer in the message: it may hold a credential.
+            throw new LumoAuthValidationError('Unexpected answer to a transaction token request: no token of type ' . self::TRANSACTION_TOKEN_TYPE . '.');
+        }
+
+        return new TransactionToken($token, self::lifetime($answer['expires_in'] ?? null), self::TRANSACTION_TOKEN_TYPE);
+    }
+
+    // ── Identity Assertion Authorization Grant (ID-JAG, Cross App Access) ─
+
+    /**
+     * Exchange the ID token of a user for an identity assertion that names the
+     * authorization server of another application. The application presents the
+     * assertion there and gets an access token, and the user sees no second consent page.
+     *
+     *     $assertion = $lumo->auth->requestIdentityAssertion($idToken, 'https://auth.wiki-app.example.com', scopes: ['mcp:read']);
+     *
+     * $audience is the issuer of the other authorization server, exactly as its
+     * discovery document publishes it. It is sent as given, and a trailing slash counts.
+     * An assertion lasts five minutes and can be used once, so request one each time.
+     *
+     * @param list<string>|string|null $scopes sent as one value, in the given order
+     * @param string|null $resource the API or MCP server that the access token is for (RFC 8707)
+     *
+     * @throws LumoAuthValidationError before any request for an empty ID token or audience, and for an answer that is not an assertion
+     * @throws LumoAuthConfigError     before any request for a client without a credential
+     * @throws LumoAuthApiError        when LumoAuth refuses: `invalid_target` (no policy for the audience), `invalid_scope`,
+     *                                 `invalid_grant`, `unauthorized_client`, `access_denied`
+     */
+    public function requestIdentityAssertion(
+        #[\SensitiveParameter]
+        string $idToken,
+        string $audience,
+        array|string|null $scopes = null,
+        ?string $resource = null,
+        ?ClientAuth $clientAuth = null,
+    ): IdentityAssertion {
+        if ($idToken === '') {
+            throw new LumoAuthValidationError('idToken is required: the ID token of the user.');
+        }
+        if ($audience === '') {
+            throw new LumoAuthValidationError('audience is required: the issuer of the other authorization server.');
+        }
+        $form = [
+            'grant_type' => self::TOKEN_EXCHANGE_GRANT,
+            'requested_token_type' => self::IDENTITY_ASSERTION_TOKEN_TYPE,
+            'subject_token' => $idToken,
+            'subject_token_type' => self::ID_TOKEN_TYPE,
+            'audience' => $audience,
+        ];
+        $scope = self::scopeString($scopes);
+        if ($scope !== null) {
+            $form['scope'] = $scope;
+        }
+        if ($resource !== null && $resource !== '') {
+            $form['resource'] = $resource;
+        }
+        $answer = $this->authenticatedCall(Routes::OAUTH_TOKEN, $form, $this->clientCredential($clientAuth, 'requestIdentityAssertion()'));
+        $assertion = is_array($answer) ? ($answer['access_token'] ?? null) : null;
+        if (!is_string($assertion) || $assertion === '' || ($answer['issued_token_type'] ?? null) !== self::IDENTITY_ASSERTION_TOKEN_TYPE) {
+            throw new LumoAuthValidationError('Unexpected answer to an identity assertion request: no assertion of type ' . self::IDENTITY_ASSERTION_TOKEN_TYPE . '.');
+        }
+
+        return new IdentityAssertion(
+            $assertion,
+            self::lifetime($answer['expires_in'] ?? null),
+            is_string($answer['scope'] ?? null) ? $answer['scope'] : null,
+            $audience,
+        );
+    }
+
+    /**
+     * Present an identity assertion at the token endpoint of the organization that
+     * this client is configured for, and get an access token. The application
+     * authenticates as a confidential client of that organization. The assertion
+     * carries the audience and the resource, so the request names neither.
+     *
+     *     $tokens = $lumo->auth->redeemIdentityAssertion($assertion);
+     *
+     * With $dpop the access token is bound to that key. The answer never holds a
+     * refresh token: when the access token expires, request a new assertion and redeem
+     * it. The call is not repeated after a refusal, because an assertion works once.
+     *
+     * @param IdentityAssertion|string $assertion the answer of requestIdentityAssertion(), or the assertion
+     * @param list<string>|string|null $scopes fewer scopes than the assertion holds
+     * @return array<string, mixed> the token response: `access_token`, `token_type`, `expires_in`, `scope`
+     *
+     * @throws LumoAuthValidationError before any request for an empty assertion, and for an answer without an access token
+     * @throws LumoAuthConfigError     before any request for a client without a credential
+     */
+    public function redeemIdentityAssertion(
+        #[\SensitiveParameter]
+        IdentityAssertion|string $assertion,
+        array|string|null $scopes = null,
+        ?ClientAuth $clientAuth = null,
+        ?DpopProofSigner $dpop = null,
+    ): array {
+        $jwt = $assertion instanceof IdentityAssertion ? $assertion->assertion : $assertion;
+        if ($jwt === '') {
+            throw new LumoAuthValidationError('assertion is required: the identity assertion.');
+        }
+        $form = ['grant_type' => self::JWT_BEARER_GRANT, 'assertion' => $jwt];
+        $scope = self::scopeString($scopes);
+        if ($scope !== null) {
+            $form['scope'] = $scope;
+        }
+        $answer = $this->authenticatedCall(Routes::OAUTH_TOKEN, $form, $this->clientCredential($clientAuth, 'redeemIdentityAssertion()'), $dpop);
+        if (!is_array($answer) || !is_string($answer['access_token'] ?? null) || $answer['access_token'] === '') {
+            throw new LumoAuthValidationError('Unexpected answer to the redemption of an identity assertion: no access_token.');
+        }
+
+        return $answer;
+    }
+
+    /**
+     * One form request to the token endpoint or the backchannel authentication endpoint
+     * for LumoAuthAgent, with the agent's own authentication.
+     *
+     * @internal
+     *
+     * @param array<string, string> $form
+     * @param array<string, string> $headers
+     * @return array<string, mixed>
+     */
+    public function agentRequest(string $route, array $form, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null, array $headers = [], bool $auth = false): array
+    {
+        if ($clientAuth !== null) {
+            return (array) $this->authenticatedCall($route, $form, $clientAuth, $dpop);
+        }
+
+        return (array) $this->http->call($route, form: $form, headers: $headers, auth: $auth, dpop: $dpop);
+    }
+
+    /**
+     * The client authentication of a call that needs a credential: $clientAuth, or the
+     * client ID and secret of this client.
+     *
+     * @throws LumoAuthConfigError before any request for a client without a credential
+     */
+    private function clientCredential(?ClientAuth $clientAuth, string $what): ClientAuth
+    {
+        if ($clientAuth !== null && $clientAuth->method !== ClientAuth::NONE) {
+            return $clientAuth;
+        }
+        if ($clientAuth === null && $this->clientId !== null && $this->clientId !== '' && $this->clientSecret !== null && $this->clientSecret !== '') {
+            return ClientAuth::secretBasic($this->clientId, $this->clientSecret);
+        }
+
+        throw new LumoAuthConfigError(sprintf('%s needs a client credential. Create LumoAuth with clientId and clientSecret (LUMOAUTH_CLIENT_ID, LUMOAUTH_CLIENT_SECRET), or pass clientAuth.', $what));
+    }
+
+    /**
+     * An agent API key (`agk_`) does not expire, so it is never a subject token or an
+     * actor token. The message does not hold the value.
+     *
+     * @throws LumoAuthConfigError before any request
+     */
+    private static function refuseAgentKey(#[\SensitiveParameter] ?string ...$tokens): void
+    {
+        foreach ($tokens as $token) {
+            if ($token !== null && str_starts_with($token, 'agk_')) {
+                throw new LumoAuthConfigError('An agent API key is not an access token, so it is never exchanged for another token. This call needs an access token of the agent: give the agent a private key or an enrollment.');
+            }
+        }
+    }
+
+    /** A lifetime in seconds from a JSON number; one that no int can hold is not a lifetime. */
+    private static function lifetime(mixed $expiresIn): ?int
+    {
+        return is_int($expiresIn) || (is_float($expiresIn) && abs($expiresIn) < 1e15) ? (int) $expiresIn : null;
     }
 
     public function revoke(string $token, ?string $tokenTypeHint = null, ?string $clientId = null, ?string $clientSecret = null): mixed
@@ -1004,7 +1260,13 @@ final class Auth
                 throw new LumoAuthApprovalTimeoutError(sprintf('Polling for the %s was stopped.', $label));
             }
             try {
-                return (array) $this->authenticatedCall(Routes::OAUTH_TOKEN, $form, $auth, $dpop);
+                $answer = $this->authenticatedCall(Routes::OAUTH_TOKEN, $form, $auth, $dpop);
+                if (!is_array($answer) || !is_string($answer['access_token'] ?? null) || $answer['access_token'] === '') {
+                    // A 2xx answer without a token is not an approval.
+                    throw new LumoAuthValidationError(sprintf('Unexpected answer to the token request for the %s: no access_token.', $label));
+                }
+
+                return $answer;
             } catch (LumoAuthApiError $e) {
                 switch ($e->errorCode) {
                     case 'authorization_pending':

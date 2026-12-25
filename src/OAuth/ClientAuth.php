@@ -38,6 +38,7 @@ final class ClientAuth
         private readonly ?string $attestation = null,
         private readonly ?SigningKey $instanceKey = null,
         private readonly ?string $challenge = null,
+        private readonly ?string $audience = null,
     ) {
         if ($clientId === '') {
             throw new LumoAuthValidationError('Client authentication needs the client ID.');
@@ -69,10 +70,14 @@ final class ClientAuth
         return new self(self::CLIENT_SECRET_POST, $clientId, $secret);
     }
 
-    /** A new signed client assertion for every request (`private_key_jwt`). */
-    public static function privateKeyJwt(string $clientId, ClientAssertionSigner $signer): self
+    /**
+     * A new signed client assertion for every request (`private_key_jwt`). $audience is
+     * the `aud` of the assertion when it is not the issuer of the client that sends the
+     * request: an enrolled agent signs for the issuer that LumoAuth named at enrollment.
+     */
+    public static function privateKeyJwt(string $clientId, ClientAssertionSigner $signer, ?string $audience = null): self
     {
-        return new self(self::PRIVATE_KEY_JWT, $clientId, signer: $signer);
+        return new self(self::PRIVATE_KEY_JWT, $clientId, signer: $signer, audience: $audience === '' ? null : $audience);
     }
 
     /** A client assertion that you signed yourself. LumoAuth accepts each assertion once. */
@@ -121,7 +126,7 @@ final class ClientAuth
             case self::PRIVATE_KEY_JWT:
                 $form['client_id'] = $this->clientId;
                 $form['client_assertion_type'] = ClientAssertionSigner::CLIENT_ASSERTION_TYPE;
-                $form['client_assertion'] = $this->assertion ?? ($this->signer ?? throw new \LogicException('no signer'))->create($this->clientId, $audience);
+                $form['client_assertion'] = $this->assertion ?? ($this->signer ?? throw new \LogicException('no signer'))->create($this->clientId, $this->audience ?? $audience);
 
                 return [];
             case self::ATTEST_JWT_CLIENT_AUTH:

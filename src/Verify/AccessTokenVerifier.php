@@ -35,7 +35,14 @@ final class AccessTokenVerifier
 {
     /** Algorithms that LumoAuth signs access tokens with. */
     public const TOKEN_ALGS = ['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512'];
-    public const DEFAULT_PROOF_MAX_AGE = 300;
+    /** Seconds that a DPoP proof may be old (sdk-contract/vectors/dpop-proof.json). */
+    public const DEFAULT_PROOF_MAX_AGE = 60;
+    /** The highest value of $proofMaxAge: LumoAuth's own window. */
+    public const MAX_PROOF_MAX_AGE = 300;
+    /** Seconds that the `iat` of a DPoP proof may be ahead of this clock, at most. */
+    public const PROOF_FUTURE_SKEW = 60;
+    public const PROOF_JTI_MIN_CHARACTERS = 16;
+    public const PROOF_JTI_MAX_CHARACTERS = 512;
 
     public readonly string $issuer;
     public readonly JwksCache $jwks;
@@ -52,10 +59,14 @@ final class AccessTokenVerifier
      * @param array<string, mixed>|null $jwks a key set to use instead of fetching (tests, pinning)
      * @param string|null $customDomain the organization's own domain: the issuer is then the bare domain and the
      *                            metadata is read below `https://<domain>/api/v1`
+     * @param int $clockSkew seconds of leeway for `exp` and `nbf` of the token. The `iat` of a DPoP proof may be
+     *                            ahead by this value, and by 60 seconds at most
+     * @param int $proofMaxAge seconds that a DPoP proof may be old: 60 by default, 1 to 300. A used proof is
+     *                            remembered for this time and the leeway together
      * @param (callable(): float)|null $clock
      * @param KeySetStore|null $keyStore keeps the key set between processes (PHP-FPM): Psr16KeySetStore, Psr6KeySetStore
      *
-     * @throws LumoAuthConfigError for a missing or malformed issuer or resource
+     * @throws LumoAuthConfigError for a missing or malformed issuer or resource, and for $proofMaxAge outside 1 to 300
      */
     public function __construct(
         ?string $issuer,
@@ -75,6 +86,10 @@ final class AccessTokenVerifier
         if (trim($resource) === '') {
             throw new LumoAuthConfigError('resource is required: your resource URI, the aud of the tokens you accept.');
         }
+        if ($proofMaxAge < 1 || $proofMaxAge > self::MAX_PROOF_MAX_AGE) {
+            // A longer window is never accepted: LumoAuth itself accepts a proof for 300 seconds.
+            throw new LumoAuthConfigError(sprintf('proofMaxAge is a number of seconds from 1 to %d. The default is %d.', self::MAX_PROOF_MAX_AGE, self::DEFAULT_PROOF_MAX_AGE));
+        }
         [$this->issuer, $base] = self::resolveIssuer($issuer, $customDomain);
         $this->clock = $clock === null ? static fn (): float => microtime(true) : \Closure::fromCallable($clock);
         $this->replay = $replayCache ?? new InMemoryReplayCache(clock: $this->clock);
@@ -85,7 +100,7 @@ final class AccessTokenVerifier
      * A verifier for the organization of a LumoAuth client: its issuer (platform host or
      * custom domain) and its HTTP client for the discovery document and the keys.
      */
-    public static function forClient(LumoAuth $lumo, string $resource, bool $requireDpop = false, ?ReplayCache $replayCache = null, int $clockSkew = 60, ?KeySetStore $keyStore = null): self
+    public static function forClient(LumoAuth $lumo, string $resource, bool $requireDpop = false, ?ReplayCache $replayCache = null, int $clockSkew = 60, ?KeySetStore $keyStore = null, int $proofMaxAge = self::DEFAULT_PROOF_MAX_AGE): self
     {
         $http = $lumo->http();
 
@@ -96,6 +111,7 @@ final class AccessTokenVerifier
             clockSkew: $clockSkew,
             requireDpop: $requireDpop,
             replayCache: $replayCache,
+            proofMaxAge: $proofMaxAge,
             metadataBase: $http->baseUrl() . $http->orgPath(''),
             keyStore: $keyStore,
         );
@@ -121,7 +137,7 @@ final class AccessTokenVerifier
         }
         $header = $parts['header'];
         $typ = $header['typ'] ?? null;
-        if (!is_string($typ) || !in_array(strtolower($typ), ['at+jwt', 'application/at+jwt'], true)) {
+        if (!is_string($typ) || !in_array($typ, ['at+jwt', 'application/at+jwt'], true)) {
             throw new LumoAuthTokenError(sprintf('The token typ must be at+jwt, got "%s".', is_string($typ) ? $typ : 'none'), 'TOKEN_WRONG_TYPE');
         }
         $alg = $header['alg'] ?? null;
@@ -257,8 +273,10 @@ final class AccessTokenVerifier
             throw $bad('The DPoP proof signature is invalid.');
         }
         $p = $proof['payload'];
-        if (!is_string($p['jti'] ?? null) || $p['jti'] === '') {
-            throw $bad('The DPoP proof has no jti.');
+        $jti = $p['jti'] ?? null;
+        $jtiLength = is_string($jti) ? preg_match_all('/./us', $jti) : false;
+        if ($jtiLength === false || $jtiLength < self::PROOF_JTI_MIN_CHARACTERS || $jtiLength > self::PROOF_JTI_MAX_CHARACTERS) {
+            throw $bad('The DPoP proof needs a jti of 16 to 512 characters.');
         }
         if (!is_string($p['htm'] ?? null) || strtoupper($p['htm']) !== strtoupper($dpop->method)) {
             throw $bad('The DPoP proof htm does not match the request method.');
@@ -275,7 +293,8 @@ final class AccessTokenVerifier
         if (!self::isNumber($iat)) {
             throw $bad('The DPoP proof has no iat.');
         }
-        if ($iat > $now + $this->clockSkew) {
+        $futureSkew = max(0, min($this->clockSkew, self::PROOF_FUTURE_SKEW));
+        if ($iat > $now + $futureSkew) {
             throw $bad('The DPoP proof iat is in the future.');
         }
         if ($iat < $now - $this->proofMaxAge) {
@@ -287,7 +306,8 @@ final class AccessTokenVerifier
         if ($dpop->nonce !== null && ($p['nonce'] ?? null) !== $dpop->nonce) {
             throw $bad('The DPoP proof nonce is missing or stale.', 'DPOP_USE_NONCE');
         }
-        if ($this->replay->checkAndAdd($thumbprint . ':' . $p['jti'], $this->proofMaxAge + $this->clockSkew)) {
+        // The record lives as long as the proof could be accepted: its age and the leeway together.
+        if ($this->replay->checkAndAdd($thumbprint . ':' . $jti, $this->proofMaxAge + $futureSkew)) {
             throw $bad('The DPoP proof jti was used before.', 'DPOP_REPLAYED');
         }
     }

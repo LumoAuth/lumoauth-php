@@ -40,9 +40,13 @@ final class Routes
     public const AGENTS_ATTEST = 'agents.attest';
     public const AGENTS_LIST_CONNECTIONS = 'agents.listConnections';
     public const AGENTS_GET_CONNECTION_TOKEN = 'agents.getConnectionToken';
+    public const AGENTS_REPORT_TOOL_CALLS = 'agents.reportToolCalls';
+    public const AGENTS_START_ENROLLMENT = 'agents.startEnrollment';
+    public const AGENTS_POLL_ENROLLMENT = 'agents.pollEnrollment';
     // ── approvals: Push approval for actions
     public const APPROVALS_CREATE = 'approvals.create';
     public const APPROVALS_STATUS = 'approvals.status';
+    public const APPROVALS_REDEEM = 'approvals.redeem';
     // ── auth: OAuth 2.1 / OIDC token-endpoint flows and userinfo
     public const OAUTH_AUTHORIZE = 'oauth.authorize';
     public const OAUTH_LOGIN_JSON = 'oauth.loginJson';
@@ -64,6 +68,7 @@ final class Routes
     public const JIT_REQUEST = 'jit.request';
     public const JIT_REQUEST_STATUS = 'jit.requestStatus';
     public const JIT_TOKEN = 'jit.token';
+    public const JIT_REDEEM = 'jit.redeem';
     // ── mcp: MCP: token exchange for one MCP server (built on oauth.token) and the per-tool check that an MCP server asks with its own client-credentials token
     public const MCP_AUTHORIZE_TOOL = 'mcp.authorizeTool';
     // ── permissions: RBAC permission checks (bearer-scoped, org inferred from the credential)
@@ -107,8 +112,12 @@ final class Routes
         'agents.attest' => ['POST', '/orgs/{orgId}/api/v1/agents/{agentId}/attest'],
         'agents.listConnections' => ['GET', '/orgs/{orgId}/api/v1/agents/me/connections'],
         'agents.getConnectionToken' => ['POST', '/orgs/{orgId}/api/v1/agents/me/connections/{connectionId}/token'],
+        'agents.reportToolCalls' => ['POST', '/orgs/{orgId}/api/v1/agents/me/tool-calls'],
+        'agents.startEnrollment' => ['POST', '/orgs/{orgId}/api/v1/agents/enrollments'],
+        'agents.pollEnrollment' => ['POST', '/orgs/{orgId}/api/v1/agents/enrollments/token'],
         'approvals.create' => ['POST', '/orgs/{orgId}/api/v1/agents/me/approvals'],
         'approvals.status' => ['GET', '/orgs/{orgId}/api/v1/agents/me/approvals/{token}/status'],
+        'approvals.redeem' => ['POST', '/orgs/{orgId}/api/v1/agents/me/approvals/{token}/redeem'],
         'oauth.authorize' => ['GET', '/orgs/{orgId}/api/v1/oauth/authorize'],
         'oauth.loginJson' => ['POST', '/orgs/{orgId}/api/v1/oauth/login/json'],
         'oauth.logout' => ['GET', '/orgs/{orgId}/api/v1/oauth/logout'],
@@ -128,6 +137,7 @@ final class Routes
         'jit.request' => ['POST', '/orgs/{orgId}/api/v1/jit/request'],
         'jit.requestStatus' => ['GET', '/orgs/{orgId}/api/v1/jit/request/{requestId}/status'],
         'jit.token' => ['POST', '/orgs/{orgId}/api/v1/jit/request/{requestId}/token'],
+        'jit.redeem' => ['POST', '/orgs/{orgId}/api/v1/jit/redeem'],
         'mcp.authorizeTool' => ['POST', '/orgs/{orgId}/api/v1/mcp/servers/{serverId}/tools/authorize'],
         'permissions.check' => ['POST', '/api/v1/authz/check'],
         'permissions.checkAll' => ['POST', '/api/v1/authz/check-all'],

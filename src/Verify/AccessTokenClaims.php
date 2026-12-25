@@ -69,6 +69,14 @@ final class AccessTokenClaims
         return $this->isAgent && str_starts_with($this->sub, 'agent_') ? substr($this->sub, 6) : null;
     }
 
+    /** @return list<string> the `roles` claim, empty when the token carries none */
+    public function roles(): array
+    {
+        $roles = $this->claims['roles'] ?? null;
+
+        return is_array($roles) ? array_values(array_filter($roles, 'is_string')) : [];
+    }
+
     /** True when the token carries `act`: somebody acts for `sub`. */
     public function isDelegated(): bool
     {

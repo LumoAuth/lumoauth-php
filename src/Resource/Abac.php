@@ -55,7 +55,7 @@ final class Abac
     /** @param array<string, mixed>|null $context */
     public function isAllowed(string $resourceType, string $action, ?string $resourceId = null, ?array $context = null): bool
     {
-        return (bool) ($this->check($resourceType, $action, $resourceId, $context)['allowed'] ?? false);
+        return ($this->check($resourceType, $action, $resourceId, $context)['allowed'] ?? null) === true;
     }
 
     /**

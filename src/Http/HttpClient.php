@@ -11,11 +11,15 @@ use LumoAuth\Error\LumoAuthApiError;
 use LumoAuth\Error\LumoAuthAuthenticationError;
 use LumoAuth\Error\LumoAuthBudgetExceededError;
 use LumoAuth\Error\LumoAuthConfigError;
+use LumoAuth\Error\LumoAuthLimitExceededError;
 use LumoAuth\Error\LumoAuthNetworkError;
 use LumoAuth\Error\LumoAuthNotFoundError;
 use LumoAuth\Error\LumoAuthPermissionDeniedError;
 use LumoAuth\Error\LumoAuthRateLimitError;
+use LumoAuth\Error\LumoAuthTooManyPendingApprovalsError;
+use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Routes;
+use LumoAuth\TraceContext;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
@@ -37,6 +41,9 @@ use Psr\Http\Message\StreamFactoryInterface;
  *   (LumoAuthPermissionDeniedError) pick the class whatever the status, so a
  *   400 and a 401 / 403 of the same refusal are caught the same way.
  * - Sends a DPoP proof when asked, and retries once on `use_dpop_nonce`.
+ * - Sends a W3C `traceparent` header on every request (LumoAuth\TraceContext). A
+ *   header that the caller set is kept. traced() gives the requests of one public
+ *   call one trace ID.
  * - Wraps transport exceptions in LumoAuthNetworkError.
  * - Returns decoded JSON (array|scalar) or null for 204 / empty bodies.
  * - Holds the one address rule of the SDK ({@see self::route()}): on the platform
@@ -64,6 +71,8 @@ final class HttpClient
         'invalid_client' => LumoAuthAuthenticationError::class,
         'unauthorized_client' => LumoAuthPermissionDeniedError::class,
         'access_denied' => LumoAuthPermissionDeniedError::class,
+        'limit_exceeded' => LumoAuthLimitExceededError::class,
+        'too_many_pending_approvals' => LumoAuthTooManyPendingApprovalsError::class,
     ];
 
     /** The path segment that names the organization on the platform host. A custom domain has none. */
@@ -77,9 +86,15 @@ final class HttpClient
     /** @var (\Closure(): ?string)|null */
     private readonly ?\Closure $tokenProvider;
     private ?DpopProofSigner $dpop = null;
+    /** @var (\Closure(): ?string)|null */
+    private readonly ?\Closure $traceparentProvider;
+    /** The `traceparent` of the public call that is running (traced()), or null. */
+    private ?string $activeTraceparent = null;
 
     /**
      * @param (callable(): ?string)|null $tokenProvider
+     * @param (callable(): ?string)|null $traceparentProvider called for each request; a valid `traceparent` that it
+     *                                  returns is sent, and any other answer is ignored
      * @param string|null $customDomain the organization's own domain (`auth.acme.com` or `https://auth.acme.com`);
      *                                  when it is set, it replaces $baseUrl for every request
      *
@@ -94,12 +109,14 @@ final class HttpClient
         ?RequestFactoryInterface $requestFactory = null,
         ?StreamFactoryInterface $streamFactory = null,
         ?string $customDomain = null,
+        ?callable $traceparentProvider = null,
     ) {
+        $this->traceparentProvider = $traceparentProvider === null ? null : \Closure::fromCallable($traceparentProvider);
         $this->customDomain = self::normalizeCustomDomain($customDomain);
         // A custom domain wins: the base URL is not used for any request.
         $this->baseUrl = $this->customDomain ?? rtrim($baseUrl, '/');
         $this->tokenProvider = $tokenProvider === null ? null : \Closure::fromCallable($tokenProvider);
-        $this->client = $client ?? Psr18ClientDiscovery::find();
+        $this->client = $client ?? self::discoverClient();
         $this->requestFactory = $requestFactory ?? Psr17FactoryDiscovery::findRequestFactory();
         $this->streamFactory = $streamFactory ?? Psr17FactoryDiscovery::findStreamFactory();
     }
@@ -274,7 +291,13 @@ final class HttpClient
      * On a custom domain, give the path without the `/orgs/{orgId}` segment, or build
      * it with orgPath(). A path that starts with the segment of the client's own
      * organization still works: the segment is removed when the client has that
-     * organization ID. A full URL is sent as it is.
+     * organization ID.
+     *
+     * The address is a path that starts with one `/`, or a full http(s) URL; any other
+     * text throws LumoAuthValidationError. The API key and the token of the client go
+     * only to the origin of the base URL (or of the custom domain). A full URL of
+     * another origin needs `auth: false`, and it gets no `traceparent` header. The
+     * client never follows a redirect: a 3xx answer is an error.
      *
      * @param array<string, mixed>|null $json
      * @param array<string, string>|null $form
@@ -290,7 +313,31 @@ final class HttpClient
      */
     public function request(string $method, string $pathOrUrl, ?array $json = null, ?array $form = null, array $query = [], array $headers = [], bool $auth = true, bool $raw = false, ?string $rawBody = null, ?DpopProofSigner $dpop = null, ?\Closure $prepare = null): mixed
     {
-        $url = preg_match('#^https?://#i', $pathOrUrl) === 1 ? $pathOrUrl : $this->baseUrl . $this->withoutOwnOrgSegment($pathOrUrl);
+        // One request is one public call at least: a token that the token provider
+        // fetches for it, and a retry with a DPoP nonce, carry the same trace ID.
+        $own = null;
+        foreach ($headers as $name => $value) {
+            if (strtolower($name) === TraceContext::HEADER) {
+                $own = $value;
+            }
+        }
+
+        return $this->traced(fn (): mixed => $this->send($method, $pathOrUrl, $json, $form, $query, $headers, $auth, $raw, $rawBody, $dpop, $prepare), $own);
+    }
+
+    /**
+     * @param array<string, mixed>|null $json
+     * @param array<string, string>|null $form
+     * @param array<string, string|int|null> $query
+     * @param array<string, string> $headers
+     */
+    private function send(string $method, string $pathOrUrl, ?array $json, ?array $form, array $query, array $headers, bool $auth, bool $raw, ?string $rawBody, ?DpopProofSigner $dpop, ?\Closure $prepare): mixed
+    {
+        [$url, $ownOrigin] = $this->address($pathOrUrl);
+        if ($auth && !$ownOrigin) {
+            // The API key and the token of this client belong to LumoAuth's own origin.
+            throw new LumoAuthValidationError('This address is not at the base URL of the client, so the credential of the client is not sent to it. For a request to another server, pass auth: false and set the Authorization header of that server yourself.');
+        }
         $query = array_filter($query, static fn ($v) => $v !== null);
         if ($query !== []) {
             $url .= (str_contains($url, '?') ? '&' : '?') . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
@@ -300,6 +347,8 @@ final class HttpClient
         foreach ($headers as $name => $value) {
             $normalized[strtolower($name)] = $value;
         }
+        // The second check for an agent API key (sdk-contract/vectors/agent-api-key.json).
+        self::refuseAgentKey($form ?? [], [$normalized['authorization'] ?? null, $normalized['x-api-key'] ?? null], $ownOrigin);
         $signer = $dpop;
         $proofToken = null;
         if ($auth && !isset($normalized['authorization']) && !isset($normalized['x-api-key'])) {
@@ -318,6 +367,10 @@ final class HttpClient
         }
         if (!isset($normalized['accept'])) {
             $headers['Accept'] = 'application/json';
+        }
+        if (!isset($normalized[TraceContext::HEADER]) && $ownOrigin) {
+            // Not part of a DPoP proof, and no AAuth signature covers it. Another server gets none.
+            $headers[TraceContext::HEADER] = $this->activeTraceparent ?? TraceContext::newTraceparent();
         }
         $body = null;
         if ($rawBody !== null) {
@@ -338,6 +391,13 @@ final class HttpClient
                 // Client authentication that is single-use (an assertion, an attestation
                 // proof) is made again for the retry.
                 [$preparedForm, $preparedHeaders] = $prepare();
+                $preparedCredentials = [];
+                foreach ($preparedHeaders as $name => $value) {
+                    if (in_array(strtolower($name), ['authorization', 'x-api-key'], true)) {
+                        $preparedCredentials[] = $value;
+                    }
+                }
+                self::refuseAgentKey($preparedForm, $preparedCredentials, $ownOrigin);
                 $sendHeaders = $preparedHeaders + $sendHeaders;
                 $sendHeaders['Content-Type'] = 'application/x-www-form-urlencoded';
                 $body = http_build_query($preparedForm, '', '&', PHP_QUERY_RFC3986);
@@ -366,6 +426,130 @@ final class HttpClient
         }
 
         return $raw ? $response : $this->handle($response);
+    }
+
+    /**
+     * An agent API key (`agk_…`) does not expire, so it never stands in for a token:
+     * it is refused as `subject_token`, `actor_token` or `assertion` of a form, and
+     * no request to another origin carries one in `Authorization`, `X-API-Key` or a
+     * form. The message never shows the value.
+     *
+     * @param array<array-key, mixed> $form
+     * @param list<mixed> $credentials the values of the `Authorization` and `X-API-Key` headers
+     *
+     * @throws LumoAuthConfigError before the request is made
+     */
+    private static function refuseAgentKey(array $form, array $credentials, bool $ownOrigin): void
+    {
+        $isKey = static fn (mixed $value): bool => is_string($value) && preg_match('/(?:\A|\s)agk_/', $value) === 1;
+        foreach (['subject_token', 'actor_token', 'assertion'] as $member) {
+            if ($isKey($form[$member] ?? null)) {
+                throw new LumoAuthConfigError(sprintf('An agent API key cannot be the %s of a token request: it does not expire. Give the agent a private key or a client secret, or enroll it.', $member));
+            }
+        }
+        if ($ownOrigin) {
+            return;
+        }
+        foreach ([...$credentials, ...array_values($form)] as $value) {
+            if ($isKey($value)) {
+                throw new LumoAuthConfigError('An agent API key goes only to LumoAuth: this request is for another server.');
+            }
+        }
+    }
+
+    /**
+     * The URL of a request and whether it is at the client's own origin
+     * (sdk-contract/vectors/request-address.json). An address is a path that starts
+     * with one `/`, or a full http(s) URL. A path is joined to the base URL. Only a URL
+     * with the scheme, host and port of the base URL is the client's own origin.
+     *
+     * @return array{0: string, 1: bool}
+     *
+     * @throws LumoAuthValidationError for any other address, before a request is made
+     */
+    private function address(string $pathOrUrl): array
+    {
+        if (preg_match('/[\x00-\x20\x7f\\\\]/', $pathOrUrl) === 1) {
+            throw new LumoAuthValidationError('The address of a request must not hold a backslash, a space or a control character.');
+        }
+        if (preg_match('#^https?://#i', $pathOrUrl) === 1) {
+            return [$pathOrUrl, self::origin($pathOrUrl) !== null && self::origin($pathOrUrl) === self::origin($this->baseUrl)];
+        }
+        if (!str_starts_with($pathOrUrl, '/') || str_starts_with($pathOrUrl, '//')) {
+            throw new LumoAuthValidationError('The address of a request is a path that starts with one "/", or a full http:// or https:// URL.');
+        }
+        $url = $this->baseUrl . $this->withoutOwnOrgSegment($pathOrUrl);
+        if (self::origin($url) === null || self::origin($url) !== self::origin($this->baseUrl)) {
+            throw new LumoAuthValidationError('The address of a request does not stay at the base URL of the client.');
+        }
+
+        return [$url, true];
+    }
+
+    /** `scheme://host:port` of a URL in lower case, or null for a URL without a host or with user information. */
+    private static function origin(string $url): ?string
+    {
+        $parts = parse_url($url);
+        if (!is_array($parts) || !is_string($parts['host'] ?? null) || $parts['host'] === '' || isset($parts['user']) || isset($parts['pass'])) {
+            return null;
+        }
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        if ($scheme !== 'https' && $scheme !== 'http') {
+            return null;
+        }
+
+        return $scheme . '://' . strtolower($parts['host']) . ':' . ($parts['port'] ?? ($scheme === 'https' ? 443 : 80));
+    }
+
+    /**
+     * The PSR-18 client that discovery finds, set so that it follows no redirect. A
+     * redirect answer is then an error of the call. A client that follows a redirect
+     * to another host can send the API key and the request body there.
+     */
+    private static function discoverClient(): ClientInterface
+    {
+        return self::withoutRedirects(Psr18ClientDiscovery::find());
+    }
+
+    /**
+     * $client, or a client of the same kind that follows no redirect. Symfony's PSR-18
+     * client follows 20 redirects by default; Guzzle's PSR-18 method follows none.
+     *
+     * @internal
+     */
+    public static function withoutRedirects(ClientInterface $client): ClientInterface
+    {
+        $symfony = 'Symfony\Component\HttpClient\Psr18Client';
+        if ($client instanceof $symfony && class_exists('Symfony\Component\HttpClient\HttpClient')) {
+            return new $symfony(\Symfony\Component\HttpClient\HttpClient::create(['max_redirects' => 0]));
+        }
+
+        return $client;
+    }
+
+    /**
+     * Run $call as one public call of the SDK: every request that it sends carries the
+     * same `traceparent`, so that LumoAuth records them under one trace ID (a create
+     * request and its polls, the start of an enrollment and its polls). $traceparent is
+     * the caller's value for this call. Without a valid one, the value comes from the
+     * provider, the OpenTelemetry span or a new trace. A call inside another traced call
+     * keeps the trace of the outer call.
+     *
+     * @template T
+     * @param \Closure(): T $call
+     * @return T
+     */
+    public function traced(\Closure $call, ?string $traceparent = null): mixed
+    {
+        if ($this->activeTraceparent !== null) {
+            return $call();
+        }
+        $this->activeTraceparent = TraceContext::resolve($traceparent, $this->traceparentProvider);
+        try {
+            return $call();
+        } finally {
+            $this->activeTraceparent = null;
+        }
     }
 
     /**
@@ -404,6 +588,26 @@ final class HttpClient
             $seconds = self::retryAfterSeconds($response->getHeaderLine('Retry-After'));
             throw new LumoAuthBudgetExceededError($message, retryAfter: $seconds, body: $body, errorCode: (string) $code, statusCode: $status);
         }
+        if ($class === LumoAuthLimitExceededError::class || $class === LumoAuthTooManyPendingApprovalsError::class) {
+            // The body's retry_after, or the Retry-After header. Neither answer is ever repeated by the SDK.
+            $fields = is_array($body) ? $body : [];
+            $after = $fields['retry_after'] ?? null;
+            $seconds = (is_int($after) || is_float($after)) && $after >= 0 ? (float) $after : self::retryAfterSeconds($response->getHeaderLine('Retry-After'));
+            if ($class === LumoAuthLimitExceededError::class) {
+                $limit = $fields['limit'] ?? null;
+                throw new LumoAuthLimitExceededError($message, is_array($limit) ? $limit : null, $seconds, $body, (string) $code, $status);
+            }
+            throw new LumoAuthTooManyPendingApprovalsError(
+                $message,
+                is_string($fields['scope'] ?? null) ? $fields['scope'] : null,
+                is_int($fields['max_pending'] ?? null) ? $fields['max_pending'] : null,
+                is_int($fields['pending'] ?? null) ? $fields['pending'] : null,
+                $seconds,
+                $body,
+                (string) $code,
+                $status,
+            );
+        }
         if ($class === LumoAuthRateLimitError::class) {
             $seconds = self::retryAfterSeconds($response->getHeaderLine('Retry-After'));
             throw new LumoAuthRateLimitError($message, $code ?? 'RATE_LIMITED', $status, $body, $seconds);
@@ -413,7 +617,12 @@ final class HttpClient
             $default = new $class();
             throw new $class($message, $code ?? $default->errorCode, $status, $body);
         }
-        throw new LumoAuthApiError($message, $code ?? 'API_ERROR', $status, $body);
+        $error = new LumoAuthApiError($message, $code ?? 'API_ERROR', $status, $body);
+        if ($status >= 500) {
+            $error->unavailableFor = self::retryAfterSeconds($response->getHeaderLine('Retry-After'));
+        }
+
+        throw $error;
     }
 
     /**

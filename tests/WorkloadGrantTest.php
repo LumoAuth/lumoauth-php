@@ -124,7 +124,7 @@ final class WorkloadGrantTest extends TestCase
         self::assertFalse($request->hasHeader('Authorization'), "$message: no Authorization header");
         self::assertFalse($request->hasHeader('X-API-Key'), "$message: no API key");
         $names = array_map('strtolower', array_keys($request->getHeaders()));
-        self::assertSame([], array_values(array_diff($names, ['host', 'accept', 'content-type', 'dpop'])), "$message: no other header");
+        self::assertSame([], array_values(array_diff($names, ['host', 'accept', 'content-type', 'dpop', 'traceparent'])), "$message: no other header");
         $form = self::form($request);
         foreach (['client_id', 'client_secret', 'client_assertion', 'client_assertion_type'] as $field) {
             self::assertArrayNotHasKey($field, $form, $message);

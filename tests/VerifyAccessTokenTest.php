@@ -153,6 +153,110 @@ final class VerifyAccessTokenTest extends TestCase
         }
     }
 
+    /** sdk-contract/vectors/dpop-proof.json: the jti, the iat window and the replay record. */
+    public function testTheDpopProofRulesOfTheVector(): void
+    {
+        if (ContractFiles::dir() === null) {
+            self::markTestSkipped('sdk-contract is not checked out next to sdk-php.');
+        }
+        $vector = ContractFiles::load('vectors/dpop-proof.json');
+        self::assertSame($vector['values'], [
+            'jti_min_characters' => AccessTokenVerifier::PROOF_JTI_MIN_CHARACTERS,
+            'jti_max_characters' => AccessTokenVerifier::PROOF_JTI_MAX_CHARACTERS,
+            'max_age_seconds_default' => AccessTokenVerifier::DEFAULT_PROOF_MAX_AGE,
+            'max_age_seconds_limit' => AccessTokenVerifier::MAX_PROOF_MAX_AGE,
+            'future_skew_seconds' => AccessTokenVerifier::PROOF_FUTURE_SKEW,
+        ]);
+        $key = SigningKey::generate('ES256');
+        $token = self::token(['cnf' => ['jkt' => $key->thumbprint()]]);
+        $clock = (float) self::NOW;
+        $proof = static function (array $changes, ?SigningKey $with = null, ?string $for = null) use ($key, $token): string {
+            $with ??= $key;
+            $claims = ['jti' => Base64Url::encode(random_bytes(24)), 'htm' => 'POST', 'htu' => self::RESOURCE, 'iat' => self::NOW, 'ath' => DpopProofSigner::accessTokenHash($for ?? $token)];
+            foreach ($changes as $name => $value) {
+                if ($value === null) {
+                    unset($claims[$name]);
+                } else {
+                    $claims[$name] = $value;
+                }
+            }
+
+            return Jws::sign(['typ' => 'dpop+jwt', 'alg' => $with->alg, 'jwk' => $with->jwkMembers()], $claims, $with->withKid(null));
+        };
+        $verifier = static function (array $options = []) use (&$clock): AccessTokenVerifier {
+            return new AccessTokenVerifier(self::ISSUER, self::RESOURCE, ...$options + ['jwks' => self::key()->jwks(), 'clock' => static function () use (&$clock): float { return $clock; }]);
+        };
+        $accepted = static function (AccessTokenVerifier $v, string $proofText, ?string $with = null) use ($token): ?string {
+            try {
+                $v->verify($with ?? $token, new DpopRequest('POST', self::RESOURCE, $proofText, 'DPoP'));
+
+                return null;
+            } catch (LumoAuthTokenError $e) {
+                // A refusal never echoes the proof or the token.
+                self::assertStringNotContainsString($proofText, $e->getMessage() . $e->challenge());
+                self::assertStringNotContainsString($with ?? $token, $e->getMessage() . $e->challenge());
+
+                return $e->errorCode;
+            }
+        };
+
+        foreach ($vector['jti_cases'] as $case) {
+            self::assertSame($case['accepted'] ? null : 'DPOP_INVALID', $accepted($verifier(), $proof(['jti' => $case['jti']])), 'jti: ' . $case['why']);
+        }
+        // The length is counted in characters: 16 letters of two bytes each, 512 and 513 characters.
+        self::assertNull($accepted($verifier(), $proof(['jti' => str_repeat('ä', 16)])));
+        self::assertNull($accepted($verifier(), $proof(['jti' => str_repeat('a', 512)])));
+        self::assertSame('DPOP_INVALID', $accepted($verifier(), $proof(['jti' => str_repeat('a', 513)])));
+
+        foreach ($vector['iat_cases'] as $i => $case) {
+            $maxAge = $case['max_age_seconds'] ?? null;
+            try {
+                $v = $verifier($maxAge === null ? [] : ['proofMaxAge' => $maxAge]);
+            } catch (LumoAuthConfigError) {
+                // An option above 300 is refused when the verifier is created: it never widens the window.
+                self::assertGreaterThan(300, $maxAge);
+                self::assertFalse($case['accepted'], "iat case $i");
+                continue;
+            }
+            self::assertSame($case['accepted'], $accepted($v, $proof(['iat' => self::NOW + $case['offset_seconds']])) === null, "iat case $i");
+        }
+        foreach ([0, -1, 301] as $bad) {
+            try {
+                $verifier(['proofMaxAge' => $bad]);
+                self::fail("proofMaxAge $bad must be refused");
+            } catch (LumoAuthConfigError) {
+            }
+        }
+        // A larger clock skew for the token does not widen the window of the proof.
+        self::assertSame('DPOP_INVALID', $accepted($verifier(['clockSkew' => 600]), $proof(['iat' => self::NOW + 61])));
+        self::assertSame('DPOP_INVALID', $accepted($verifier(), $proof(['iat' => 'now'])));
+        self::assertSame('DPOP_INVALID', $accepted($verifier(), $proof(['iat' => null])));
+
+        foreach ($vector['replay_cases'] as $i => $case) {
+            $v = $verifier();
+            $jti = Base64Url::encode(random_bytes(24));
+            // The first proof is as far ahead as the window allows, so only the record can refuse the second use.
+            $clock = (float) self::NOW + $case['first_at'];
+            self::assertNull($accepted($v, $proof(['jti' => $jti, 'iat' => self::NOW + 59])), "replay case $i, first use");
+            $clock = (float) self::NOW + $case['second_at'];
+            if ($case['other_key'] ?? false) {
+                $other = SigningKey::generate('ES256');
+                $otherToken = self::token(['cnf' => ['jkt' => $other->thumbprint()]]);
+                $second = $accepted($v, $proof(['jti' => $jti, 'iat' => self::NOW + 59], $other, $otherToken), $otherToken);
+            } else {
+                $second = $accepted($v, $proof(['jti' => $jti, 'iat' => self::NOW + 59]));
+            }
+            self::assertSame($case['accepted_second'] ? null : 'DPOP_REPLAYED', $second, "replay case $i");
+        }
+        $clock = (float) self::NOW;
+        // With a max age of 300 the record lives 360 seconds.
+        $v = $verifier(['proofMaxAge' => 300]);
+        $jti = Base64Url::encode(random_bytes(24));
+        self::assertNull($accepted($v, $proof(['jti' => $jti, 'iat' => self::NOW + 59])));
+        $clock = (float) self::NOW + 358;
+        self::assertSame('DPOP_REPLAYED', $accepted($v, $proof(['jti' => $jti, 'iat' => self::NOW + 59])));
+    }
+
     public function testKeysComeFromDiscoveryAndAreFetchedAgainForAnUnknownKid(): void
     {
         $rotated = SigningKey::generate('ES256', 'acme-corp-es256-2');

@@ -17,7 +17,7 @@ final class Zanzibar
 
     public function check(string $object, string $relation, string $subject): bool
     {
-        return (bool) ($this->checkDetailed($object, $relation, $subject)['allowed'] ?? false);
+        return ($this->checkDetailed($object, $relation, $subject)['allowed'] ?? null) === true;
     }
 
     /** @return array<string, mixed> */
@@ -30,7 +30,7 @@ final class Zanzibar
 
     /**
      * Who has `relation` on `object`, including subjects reached through
-     * namespace rewrites. Needs the oracle privilege (`authz.check`).
+     * namespace rewrites. Needs the `authz:check` scope.
      *
      * @return array<string, mixed> the root tree node
      */

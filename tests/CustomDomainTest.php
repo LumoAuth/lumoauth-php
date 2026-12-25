@@ -297,8 +297,9 @@ final class CustomDomainTest extends TestCase
         $http->request('GET', '/orgs/' . $ownOrg . '/api/v1/documents');
         self::assertSame($domain . '/orgs/' . $ownOrg . '/api/v1/documents', $this->sentUrl());
 
-        // A full URL is sent as it is, and so is every path on the platform host.
-        $own->request('GET', 'https://rs.example/orgs/' . $ownOrg . '/api/v1/documents');
+        // A full URL of another server is sent as it is, without the credential of the
+        // client. So is every path on the platform host.
+        $own->request('GET', 'https://rs.example/orgs/' . $ownOrg . '/api/v1/documents', auth: false);
         self::assertSame('https://rs.example/orgs/' . $ownOrg . '/api/v1/documents', $this->sentUrl());
         $this->platform()->http()->request('GET', '/orgs/' . $ownOrg . '/api/v1/documents');
         self::assertSame($this->vector()['platform']['base_url'] . '/orgs/' . $ownOrg . '/api/v1/documents', $this->sentUrl());

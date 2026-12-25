@@ -455,18 +455,25 @@ final class SymfonyRequirePoppySessionTest extends TestCase
         }
         $domain = CustomDomainVector::domain();
         // A custom domain needs no url and no org_id.
-        $container = $this->container(['custom_domain' => (string) parse_url($domain, PHP_URL_HOST), 'api_key' => 'lk_test']);
+        $container = $this->container(['custom_domain' => (string) parse_url($domain, PHP_URL_HOST), 'api_key' => 'lk_test', 'audience' => 'https://api.acme.com']);
 
         $lumo = $container->get(LumoAuth::class);
         self::assertSame($domain, $lumo->customDomain);
         self::assertSame($domain, $lumo->baseUrl);
         self::assertSame($domain, $lumo->issuer());
 
-        // The access token handler of the security component asks the custom domain.
-        $this->fake->queue(200, ['sub' => '0193a5c2-7d1e-7c7a-9a52-3f0f2b6c9e11']);
-        $badge = $container->get(LumoAuthAccessTokenHandler::class)->getUserBadgeFrom('access-token');
+        // The access token handler of the security component reads the keys of the custom domain,
+        // and the issuer of an accepted token is the bare domain.
+        $key = \LumoAuth\Jose\SigningKey::generate('ES256', 'key-1');
+        $this->fake
+            ->queue(200, ['issuer' => $domain, 'jwks_uri' => $domain . '/api/v1/.well-known/jwks.json'])
+            ->queue(200, $key->jwks());
+        $token = \LumoAuth\Jose\Jws::sign(['typ' => 'at+jwt'], ['iss' => $domain, 'aud' => 'https://api.acme.com', 'sub' => '0193a5c2-7d1e-7c7a-9a52-3f0f2b6c9e11', 'exp' => time() + 300], $key);
+        $badge = $container->get(LumoAuthAccessTokenHandler::class)->getUserBadgeFrom($token);
         self::assertSame('0193a5c2-7d1e-7c7a-9a52-3f0f2b6c9e11', $badge->getUserIdentifier());
-        self::assertSame(CustomDomainVector::url('oauth.userinfo'), (string) $this->fake->last()->getUri());
+        foreach ($this->fake->requests as $request) {
+            self::assertStringStartsWith($domain . '/api/v1/.well-known/', (string) $request->getUri());
+        }
 
         // With url and org_id set too, the custom domain wins and the organization is never in a path.
         $both = $this->container(['custom_domain' => $domain, 'url' => 'https://app.lumoauth.dev', 'org_id' => CustomDomainVector::orgId()])->get(LumoAuth::class);

@@ -16,9 +16,13 @@ use LumoAuth\Routes;
  * `userId:` (the LumoAuth user ID, a UUID) or `agentId:` (the `agt_…` agent ID).
  * The SDK sends it as `subject: {"type": "user"|"agent", "id": …}`.
  * Asking about another subject needs the `authz:check` scope (an organization
- * API key can hold it) or the `authz.check` permission. Without it the server
+ * API key can hold it). Without it the server
  * answers 403 `INSUFFICIENT_PERMISSIONS`. An ID that is not in the organization
  * gives 404 `SUBJECT_NOT_FOUND` (LumoAuthNotFoundError).
+ *
+ * Every check is one request to LumoAuth. The SDK keeps no answer, so a permission
+ * that was revoked stops working at the next check
+ * (sdk-contract/vectors/permission-cache.json).
  */
 final class Permissions
 {
@@ -29,7 +33,7 @@ final class Permissions
     /** @param array<string, mixed>|null $context */
     public function check(string $permission, ?array $context = null, ?string $userId = null, ?string $agentId = null): bool
     {
-        return (bool) ($this->checkDetailed($permission, $context, $userId, $agentId)['allowed'] ?? false);
+        return ($this->checkDetailed($permission, $context, $userId, $agentId)['allowed'] ?? null) === true;
     }
 
     /**
@@ -56,13 +60,13 @@ final class Permissions
     /** @param list<string> $permissions @param array<string, mixed>|null $context */
     public function checkAny(array $permissions, ?array $context = null, ?string $userId = null, ?string $agentId = null): bool
     {
-        return (bool) ($this->checkAnyDetailed($permissions, $context, $userId, $agentId)['allowed'] ?? false);
+        return ($this->checkAnyDetailed($permissions, $context, $userId, $agentId)['allowed'] ?? null) === true;
     }
 
     /** @param list<string> $permissions @param array<string, mixed>|null $context */
     public function checkAll(array $permissions, ?array $context = null, ?string $userId = null, ?string $agentId = null): bool
     {
-        return (bool) ($this->checkAllDetailed($permissions, $context, $userId, $agentId)['allowed'] ?? false);
+        return ($this->checkAllDetailed($permissions, $context, $userId, $agentId)['allowed'] ?? null) === true;
     }
 
     /** @param list<string> $permissions @param array<string, mixed>|null $context @return array<string, mixed> */

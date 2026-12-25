@@ -13,6 +13,8 @@ use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\LumoAuth;
 use LumoAuth\Resource\AgentMcpToolDecision;
 use LumoAuth\Resource\McpToolDecision;
+use LumoAuth\Tests\Support\ContractFiles;
+use LumoAuth\Tests\Support\FakeHttpClient;
 
 final class McpToolAuthorizationTest extends TestCase
 {
@@ -160,6 +162,41 @@ final class McpToolAuthorizationTest extends TestCase
                 self::assertSame($class, $e::class);
                 self::assertSame($code, $e->errorCode);
             }
+        }
+    }
+
+    /** sdk-contract/vectors/tool-names.json: 80 bytes of UTF-8 text, and the SDK never cuts a name. */
+    public function testTheToolNameCasesOfTheVector(): void
+    {
+        if (ContractFiles::dir() === null) {
+            self::markTestSkipped('sdk-contract is not checked out next to sdk-php.');
+        }
+        $cases = ContractFiles::load('vectors/tool-names.json')['authorization_cases'];
+        self::assertGreaterThanOrEqual(16, count($cases));
+        foreach ($cases as $case) {
+            $tool = $case['tool'];
+            $what = $case['why'] ?? $tool;
+            foreach ([
+                'mcp->authorizeTool' => fn () => $this->server()->mcp->authorizeTool(self::SERVER, 'user', 'u-1', $tool),
+                'agents->authorizeMcpTool' => fn () => $this->client(apiKey: null, tokenProvider: static fn (): string => 'agent-token')->agents->authorizeMcpTool(self::SERVER, $tool),
+            ] as $method => $call) {
+                $this->fake = new FakeHttpClient();
+                $this->fake->queue(200, ['allowed' => true]);
+                try {
+                    $call();
+                    self::assertTrue($case['valid'], "$method accepted: $what");
+                    self::assertSame($tool, $this->fake->lastJson()['tool'], "$method: the name is sent as it is");
+                } catch (LumoAuthValidationError $e) {
+                    self::assertFalse($case['valid'], "$method refused: $what");
+                    self::assertSame([], $this->fake->requests, "$method: $what");
+                }
+            }
+        }
+        // The server ID has the same limit.
+        try {
+            $this->server()->mcp->authorizeTool(str_repeat('ä', 41), 'user', 'u-1', 'search');
+            self::fail('A server ID of 82 bytes must be refused.');
+        } catch (LumoAuthValidationError) {
         }
     }
 

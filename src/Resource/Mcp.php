@@ -16,7 +16,7 @@ use LumoAuth\Routes;
  */
 final class Mcp
 {
-    /** Longest tool name that authorizeTool() and Agents::authorizeMcpTool() accept. */
+    /** Longest tool name and server ID that authorizeTool() and Agents::authorizeMcpTool() accept, in bytes of UTF-8 text. */
     public const MAX_TOOL_LENGTH = 80;
 
     private readonly Auth $auth;
@@ -87,7 +87,7 @@ final class Mcp
      * @param string $serverId    the registered MCP server ID (`mcp_…`), not the resource URI
      * @param string $subjectType `user` or `agent`
      * @param string $subjectId   the verified MCP token's `sub`; for an agent, the `agt_…` ID also works
-     * @param string $tool        the tool name, at most 80 characters, without `/`, `:`, `#` or `*`
+     * @param string $tool        the tool name, at most 80 bytes of UTF-8 text, without `/`, `:`, `#` or `*`
      *
      * @throws LumoAuthValidationError before any request when an argument is invalid
      */
@@ -123,9 +123,14 @@ final class Mcp
             if (strpbrk($value, '/:#*') !== false) {
                 throw new LumoAuthValidationError(sprintf("Invalid MCP %s '%s': it must not contain '/', ':', '#' or '*'.", $what, $value));
             }
-        }
-        if (strlen($tool) > self::MAX_TOOL_LENGTH) {
-            throw new LumoAuthValidationError(sprintf('The MCP tool name is longer than %d characters.', self::MAX_TOOL_LENGTH));
+            // No control character (Unicode category Cc): a line feed, a tab, DEL, U+0080 to U+009F. Text that is not UTF-8 is refused too.
+            if (preg_match('/\p{Cc}/u', $value) !== 0) {
+                throw new LumoAuthValidationError(sprintf('The MCP %s must not contain a control character, such as a line feed or a tab.', $what));
+            }
+            // LumoAuth counts the bytes of the UTF-8 text (sdk-contract/vectors/tool-names.json). The SDK never cuts a name.
+            if (strlen($value) > self::MAX_TOOL_LENGTH) {
+                throw new LumoAuthValidationError(sprintf('The MCP %s is longer than %d bytes of UTF-8 text.', $what, self::MAX_TOOL_LENGTH));
+            }
         }
     }
 
