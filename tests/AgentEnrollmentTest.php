@@ -51,7 +51,8 @@ final class AgentEnrollmentTest extends TestCase
     #[\Override]
     protected function tearDown(): void
     {
-        if (is_dir($this->home)) {
+        // PHPUnit calls tearDown() also when setUp() skips the test, before $home is set.
+        if (isset($this->home) && is_dir($this->home)) {
             $files = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($this->home, \FilesystemIterator::SKIP_DOTS), \RecursiveIteratorIterator::CHILD_FIRST);
             foreach ($files as $file) {
                 $file->isDir() ? rmdir($file->getPathname()) : unlink($file->getPathname());
