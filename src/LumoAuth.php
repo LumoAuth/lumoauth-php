@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LumoAuth;
 
 use LumoAuth\Error\LumoAuthConfigError;
+use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
 use LumoAuth\Resource\Abac;
 use LumoAuth\Resource\Agents;
@@ -76,7 +77,6 @@ final class LumoAuth
     public readonly Delegation $delegation;
 
     private readonly HttpClient $http;
-    private mixed $api = null;
 
     /**
      * @param (callable(): ?string)|null $tokenProvider zero-argument callable returning a bearer token; when it yields one it wins over $apiKey
@@ -88,9 +88,12 @@ final class LumoAuth
      * @param (callable(float): void)|null $sleep waits between polls (tests pass a fake)
      * @param (callable(): float)|null     $clock seconds since the epoch (tests pass a fake)
      *
-     * @throws LumoAuthConfigError when $customDomain has a path, a query, a fragment or credentials, or another scheme
+     * @throws LumoAuthConfigError     when $customDomain has a path, a query, a fragment or credentials, or another
+     *                                 scheme, and when a credential holds a line break or another control character
+     * @throws LumoAuthValidationError when $apiKey or $clientSecret is an empty text. Null means "read the environment".
      */
     public function __construct(
+        #[\SensitiveParameter]
         ?string $apiKey = null,
         ?string $baseUrl = null,
         ?string $orgId = null,
@@ -108,7 +111,7 @@ final class LumoAuth
     ) {
         $customDomain = trim((string) $customDomain) !== '' ? $customDomain : Env::get('LUMOAUTH_CUSTOM_DOMAIN');
         $this->orgId = $orgId ?: Env::get('LUMOAUTH_ORG_ID');
-        $apiKey = $apiKey ?: Env::get('LUMOAUTH_API_KEY');
+        $apiKey = Input::given($apiKey, 'apiKey') ?? Env::get('LUMOAUTH_API_KEY');
 
         $this->http = new HttpClient(
             rtrim($baseUrl ?: (Env::get('LUMOAUTH_URL') ?? self::DEFAULT_BASE_URL), '/'),
@@ -124,7 +127,7 @@ final class LumoAuth
         $this->customDomain = $this->http->customDomain();
         $this->baseUrl = $this->http->baseUrl();
         $clientId = $clientId ?: Env::get('LUMOAUTH_CLIENT_ID');
-        $clientSecret = $clientSecret ?: Env::get('LUMOAUTH_CLIENT_SECRET');
+        $clientSecret = Input::credential(Input::given($clientSecret, 'clientSecret') ?? Env::get('LUMOAUTH_CLIENT_SECRET'), 'The client secret');
 
         $this->auth = new Auth($this->http, $clientId, $clientSecret, $sleep, $clock);
         $this->permissions = new Permissions($this->http);
@@ -161,11 +164,39 @@ final class LumoAuth
     }
 
     /**
-     * Escape hatch to the full generated REST surface (`lumoauth/api-client`):
-     * a `LumoAuth\ApiClient\Configuration` carrying this client's base URL and
-     * credential, ready for any generated API class.
+     * Escape hatch to the full generated REST surface (`lumoauth/api-client`): an API
+     * class of the generated client with this client's base URL and credential, and with
+     * an HTTP client that follows no redirect.
      *
-     *     $users = new \LumoAuth\ApiClient\Api\AdminUsersApi(null, $lumo->api());
+     *     $users = $lumo->apiClient(\LumoAuth\ApiClient\Api\AdminUsersApi::class);
+     *
+     * The object carries the credential of this moment. In a worker that serves several
+     * users, make a new one for each request.
+     *
+     * @template T of object
+     * @param class-string<T> $class
+     * @param array<string, mixed> $guzzle more Guzzle options, such as `proxy`, `verify` or `timeout`; redirects stay off
+     * @return T
+     *
+     * @throws LumoAuthConfigError when the generated client is not installed, or when this client has a custom domain
+     */
+    public function apiClient(string $class, #[\SensitiveParameter] array $guzzle = []): object
+    {
+        $config = $this->api();
+        if (!str_starts_with(ltrim($class, '\\'), 'LumoAuth\\ApiClient\\Api\\') || !class_exists($class)) {
+            throw new LumoAuthConfigError(sprintf('%s is not an API class of the generated client, such as LumoAuth\\ApiClient\\Api\\AdminUsersApi.', $class));
+        }
+
+        return new $class(HttpClient::guzzle($guzzle), $config);
+    }
+
+    /**
+     * The `LumoAuth\ApiClient\Configuration` that apiClient() uses: this client's base URL
+     * and the credential of this moment. Every call reads the token provider again and
+     * returns a new object.
+     *
+     * Prefer apiClient(). With an earlier version of `lumoauth/api-client`, an API class that
+     * you create yourself with `null` as its first argument follows redirects.
      *
      * @return \LumoAuth\ApiClient\Configuration
      *
@@ -173,9 +204,6 @@ final class LumoAuth
      */
     public function api(): object
     {
-        if ($this->api !== null) {
-            return $this->api;
-        }
         $class = 'LumoAuth\\ApiClient\\Configuration';
         if ($this->customDomain !== null) {
             // Its paths carry /orgs/{orgId}, and a custom domain answers 404 to those.
@@ -192,6 +220,18 @@ final class LumoAuth
             $config->setApiKey('X-API-Key', $apiKey);
         }
 
-        return $this->api = $config;
+        return $config;
+    }
+
+    /** @return array<string, mixed> the client without its credentials */
+    public function __debugInfo(): array
+    {
+        return $this->http->__debugInfo() + ['version' => self::VERSION];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('A LumoAuth client holds credentials and cannot be serialized.');
     }
 }

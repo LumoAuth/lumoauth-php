@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LumoAuth;
 
 use LumoAuth\Error\LumoAuthConfigError;
+use LumoAuth\Error\LumoAuthValidationError;
 
 /**
  * Central registry of every LumoAuth endpoint this SDK talks to.
@@ -175,6 +176,9 @@ final class Routes
             $value = $params[$m[1]] ?? null;
             if ($value === null || $value === '') {
                 throw new LumoAuthConfigError(sprintf('Missing route parameter "%s" for path %s', $m[1], $template));
+            }
+            if ($value === '.' || $value === '..') {
+                throw new LumoAuthValidationError(sprintf('The path parameter "%s" must not be "." or "..".', $m[1]));
             }
 
             return rawurlencode((string) $value);

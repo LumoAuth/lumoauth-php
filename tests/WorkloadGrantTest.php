@@ -718,7 +718,14 @@ final class WorkloadGrantTest extends TestCase
         self::assertSame('array', $returns(Auth::class, 'redeemWorkloadGrant'));
         self::assertSame('array', $returns(LumoAuthAgent::class, 'redeemWorkloadGrant'));
         foreach (['grant', 'expiresIn', 'scope', 'audience'] as $member) {
-            self::assertTrue((new \ReflectionProperty(WorkloadGrant::class, $member))->isReadOnly(), $member);
+            $grant = new WorkloadGrant('g', 300, 's', 'a');
+            self::assertSame(['grant' => 'g', 'expiresIn' => 300, 'scope' => 's', 'audience' => 'a'][$member], $grant->{$member});
+            try {
+                $grant->{$member} = 'x';
+                self::fail("$member is read-only");
+            } catch (\Error $e) {
+                self::assertStringContainsString('Cannot modify', $e->getMessage());
+            }
         }
     }
 }

@@ -5,25 +5,40 @@ declare(strict_types=1);
 namespace LumoAuth\OAuth;
 
 use LumoAuth\Error\LumoAuthValidationError;
+use LumoAuth\HidesSecrets;
 
 /**
  * The answer of the device authorization endpoint (RFC 8628 section 3.2). Show
  * `$userCode` and `$verificationUri` (or a QR code of `$verificationUriComplete`) to
  * the person, then poll with Auth::pollDeviceToken(). `$raw` is the answer as LumoAuth
  * sent it.
+ *
+ * @property-read string $deviceCode
+ * @property-read string $userCode
+ * @property-read string|null $verificationUriComplete
+ * @property-read array<string, mixed> $raw
  */
 final class DeviceAuthorization
 {
+    use HidesSecrets;
+
+    private const HIDDEN = ['deviceCode', 'userCode', 'verificationUriComplete', 'raw'];
+
     /** @param array<string, mixed> $raw */
     public function __construct(
-        public readonly string $deviceCode,
-        public readonly string $userCode,
+        #[\SensitiveParameter]
+        string $deviceCode,
+        #[\SensitiveParameter]
+        string $userCode,
         public readonly string $verificationUri,
-        public readonly ?string $verificationUriComplete,
+        #[\SensitiveParameter]
+        ?string $verificationUriComplete,
         public readonly int $expiresIn,
         public readonly int $interval,
-        public readonly array $raw,
+        #[\SensitiveParameter]
+        array $raw,
     ) {
+        $this->hide(['deviceCode' => $deviceCode, 'userCode' => $userCode, 'verificationUriComplete' => $verificationUriComplete, 'raw' => $raw]);
     }
 
     /** @param mixed $answer the decoded answer */
@@ -42,5 +57,15 @@ final class DeviceAuthorization
             is_numeric($answer['interval'] ?? null) && (int) $answer['interval'] > 0 ? (int) $answer['interval'] : 5,
             $answer,
         );
+    }
+
+    /**
+     * The two codes are credentials until the person answers: var_dump() and debuggers show the other members only.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return ['verificationUri' => $this->verificationUri, 'expiresIn' => $this->expiresIn, 'interval' => $this->interval];
     }
 }

@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace LumoAuth\OAuth;
 
 use LumoAuth\Error\LumoAuthValidationError;
+use LumoAuth\Input;
 use LumoAuth\Jose\SigningKey;
+use LumoAuth\Secret;
 
 /**
  * How an application authenticates at LumoAuth's OAuth endpoints (token, device
@@ -27,15 +29,20 @@ final class ClientAuth
     public const PRIVATE_KEY_JWT = 'private_key_jwt';
     public const ATTEST_JWT_CLIENT_AUTH = 'attest_jwt_client_auth';
 
+    private readonly ?Secret $secret;
+    private readonly ?Secret $assertion;
+    private readonly ?Secret $attestation;
+
     private function __construct(
         public readonly string $method,
         public readonly string $clientId,
         #[\SensitiveParameter]
-        private readonly ?string $secret = null,
+        ?string $secret = null,
         private readonly ?ClientAssertionSigner $signer = null,
         #[\SensitiveParameter]
-        private readonly ?string $assertion = null,
-        private readonly ?string $attestation = null,
+        ?string $assertion = null,
+        #[\SensitiveParameter]
+        ?string $attestation = null,
         private readonly ?SigningKey $instanceKey = null,
         private readonly ?string $challenge = null,
         private readonly ?string $audience = null,
@@ -43,6 +50,9 @@ final class ClientAuth
         if ($clientId === '') {
             throw new LumoAuthValidationError('Client authentication needs the client ID.');
         }
+        $this->secret = Secret::of($secret);
+        $this->assertion = Secret::of($assertion);
+        $this->attestation = Secret::of($attestation);
     }
 
     /** A public client: only `client_id` is sent. */
@@ -97,7 +107,7 @@ final class ClientAuth
      * (`OAuth-Client-Attestation-PoP`, made new for every request). `client_id` goes
      * in the body too.
      */
-    public static function attestation(string $clientId, string $attestation, SigningKey $instanceKey, ?string $challenge = null): self
+    public static function attestation(string $clientId, #[\SensitiveParameter] string $attestation, SigningKey $instanceKey, ?string $challenge = null): self
     {
         if ($attestation === '') {
             throw new LumoAuthValidationError('The client attestation is empty.');
@@ -117,22 +127,22 @@ final class ClientAuth
     {
         switch ($this->method) {
             case self::CLIENT_SECRET_BASIC:
-                return ['Authorization' => 'Basic ' . base64_encode($this->clientId . ':' . $this->secret)];
+                return ['Authorization' => 'Basic ' . base64_encode($this->clientId . ':' . $this->secret?->reveal())];
             case self::CLIENT_SECRET_POST:
                 $form['client_id'] = $this->clientId;
-                $form['client_secret'] = (string) $this->secret;
+                $form['client_secret'] = (string) $this->secret?->reveal();
 
                 return [];
             case self::PRIVATE_KEY_JWT:
                 $form['client_id'] = $this->clientId;
                 $form['client_assertion_type'] = ClientAssertionSigner::CLIENT_ASSERTION_TYPE;
-                $form['client_assertion'] = $this->assertion ?? ($this->signer ?? throw new \LogicException('no signer'))->create($this->clientId, $this->audience ?? $audience);
+                $form['client_assertion'] = $this->assertion?->reveal() ?? ($this->signer ?? throw new \LogicException('no signer'))->create($this->clientId, $this->audience ?? $audience);
 
                 return [];
             case self::ATTEST_JWT_CLIENT_AUTH:
                 $form['client_id'] = $this->clientId;
 
-                return ClientAttestation::headers((string) $this->attestation, $this->instanceKey ?? throw new \LogicException('no instance key'), $this->clientId, $audience, $this->challenge);
+                return ClientAttestation::headers((string) $this->attestation?->reveal(), $this->instanceKey ?? throw new \LogicException('no instance key'), $this->clientId, $audience, $this->challenge);
             default:
                 $form['client_id'] = $this->clientId;
 
@@ -145,10 +155,17 @@ final class ClientAuth
         return ['method' => $this->method, 'clientId' => $this->clientId];
     }
 
-    private static function assertSecret(string $secret): void
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('A ClientAuth holds a credential and cannot be serialized.');
+    }
+
+    private static function assertSecret(#[\SensitiveParameter] string $secret): void
     {
         if ($secret === '') {
             throw new LumoAuthValidationError('The client secret is empty.');
         }
+        Input::credential($secret, 'The client secret');
     }
 }

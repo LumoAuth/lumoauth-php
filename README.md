@@ -288,8 +288,8 @@ tracking (`trackUsage()`), tool-call receipts (`reportToolCalls()`) and a user's
 approval of one action (`requireUserAuthorization()`).
 
 The client sends its credential only to the origin of its base URL or custom domain,
-and it follows no redirect. When you pass your own PSR-18 client, use one that follows
-no redirect either.
+and it follows no redirect. This includes a Symfony or Guzzle client that you pass. For
+another PSR-18 client, use one that follows no redirect.
 
 ## Errors
 
@@ -336,7 +336,7 @@ every LumoAuth SDK.
 ## Full REST API
 
 ```php
-$users = new \LumoAuth\ApiClient\Api\AdminUsersApi(null, $lumo->api());   // needs lumoauth/api-client
+$users = $lumo->apiClient(\LumoAuth\ApiClient\Api\AdminUsersApi::class);   // needs lumoauth/api-client
 ```
 
 ## Licence

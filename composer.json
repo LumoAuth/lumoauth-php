@@ -28,7 +28,7 @@
         "psr/simple-cache": "Psr16KeySetStore: keep the organization's signing keys in a PSR-16 cache between requests",
         "guzzlehttp/guzzle": "A PSR-18 client + PSR-17 factories the SDK discovers automatically",
         "open-telemetry/api": "The SDK sends the trace of the current OpenTelemetry span in the traceparent header of its requests",
-        "lumoauth/api-client": "The generated client for the full REST surface, exposed as LumoAuth::api()"
+        "lumoauth/api-client": "The generated client for the full REST surface, used through LumoAuth::apiClient()"
     },
     "autoload": {
         "psr-4": { "LumoAuth\\": "src/" }

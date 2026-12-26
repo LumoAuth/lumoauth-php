@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace LumoAuth\Enrollment;
 
+use LumoAuth\Secret;
+
 /**
  * The answer to the start of an enrollment (Agents::startEnrollment()). Show
  * `$verificationUri`, `$userCode` and `$keyFingerprint` to the person who approves.
@@ -15,9 +17,12 @@ namespace LumoAuth\Enrollment;
  */
 final class EnrollmentStart
 {
+    private readonly Secret $enrollmentCode;
+
     public function __construct(
         #[\SensitiveParameter]
-        private readonly string $enrollmentCode,
+        string $enrollmentCode,
+        #[\SensitiveParameter]
         public readonly string $userCode,
         public readonly string $verificationUri,
         public readonly string $verificationUriComplete,
@@ -26,12 +31,13 @@ final class EnrollmentStart
         public readonly int $interval,
         public readonly ?int $preTicked = null,
     ) {
+        $this->enrollmentCode = Secret::of($enrollmentCode);
     }
 
     /** The secret of the flow, for the poll request and nothing else. */
     public function enrollmentCode(): string
     {
-        return $this->enrollmentCode;
+        return $this->enrollmentCode->reveal();
     }
 
     /**

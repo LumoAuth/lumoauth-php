@@ -6,6 +6,7 @@ namespace LumoAuth\AAuth;
 
 use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthValidationError;
+use LumoAuth\Secret;
 
 /**
  * RFC 9421 HTTP Message Signatures for the AAuth profile, with Ed25519 via
@@ -24,20 +25,20 @@ final class Signer
     /** PKCS#8 DER prefix for an Ed25519 private key (RFC 8410): the 32-byte seed follows. */
     private const PKCS8_ED25519_PREFIX = "\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
 
-    /** @var non-empty-string 64-byte libsodium secret key */
-    private readonly string $secretKey;
+    /** The 64-byte libsodium secret key. */
+    private readonly Secret $secretKey;
     /** @var non-empty-string 32-byte public key */
     private readonly string $publicKey;
 
     /** @param string $privateKey a PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`) or the raw 32-byte seed */
-    public function __construct(string $privateKey)
+    public function __construct(#[\SensitiveParameter] string $privateKey)
     {
         if (!function_exists('sodium_crypto_sign_detached')) {
             throw new LumoAuthConfigError('AAuth signing needs ext-sodium.');
         }
         $seed = self::seedFrom($privateKey);
         $pair = sodium_crypto_sign_seed_keypair($seed);
-        $this->secretKey = sodium_crypto_sign_secretkey($pair);
+        $this->secretKey = Secret::of(sodium_crypto_sign_secretkey($pair));
         $this->publicKey = sodium_crypto_sign_publickey($pair);
     }
 
@@ -80,7 +81,9 @@ final class Signer
         string $url,
         string $body = '',
         string $contentType = 'application/json',
+        #[\SensitiveParameter]
         ?string $agentToken = null,
+        #[\SensitiveParameter]
         string $authorization = '',
         string $signatureKey = '',
         ?int $created = null,
@@ -107,7 +110,7 @@ final class Signer
         ];
         $params = self::signatureParams($created, $nonce);
         $base = self::signatureBase($values, $params);
-        $signature = sodium_crypto_sign_detached($base, $this->secretKey);
+        $signature = sodium_crypto_sign_detached($base, $this->secretKey->reveal());
 
         $headers = [
             'Content-Digest' => $digest,
@@ -147,7 +150,7 @@ final class Signer
         return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '=');
     }
 
-    private static function seedFrom(string $privateKey): string
+    private static function seedFrom(#[\SensitiveParameter] string $privateKey): string
     {
         if (strlen($privateKey) === 32) {
             return $privateKey;
@@ -166,5 +169,17 @@ final class Signer
     private static function jwk(string $publicKey, string $kid): array
     {
         return ['kty' => 'OKP', 'crv' => 'Ed25519', 'x' => self::base64url($publicKey), 'use' => 'sig', 'kid' => $kid];
+    }
+
+    /** @return array<string, mixed> the public key only */
+    public function __debugInfo(): array
+    {
+        return ['publicKey' => self::base64url($this->publicKey)];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('A Signer holds a private key and cannot be serialized.');
     }
 }

@@ -482,6 +482,18 @@ final class AgentEnrollmentTest extends TestCase
             chmod($key, 0644);
             $refused('a key file that others can read', [], [$key, 'chmod 600']);
             chmod($key, 0600);
+            // The JSON file names the address that the client assertion goes to.
+            foreach ([0666, 0620, 0644] as $mode) {
+                chmod($json, $mode);
+                $refused('a JSON file that is open to others', [], [$json, 'chmod 600']);
+            }
+            chmod($json, 0600);
+            foreach ([0777, 0770, 0755] as $mode) {
+                chmod($this->paths(), $mode);
+                $refused('a directory that is open to others', [], [$this->paths(), 'chmod 700']);
+            }
+            chmod($this->paths(), 0700);
+            self::assertSame('agt_0123456789abcdef', $load()->clientId);
         }
 
         file_put_contents($json, '{not json');

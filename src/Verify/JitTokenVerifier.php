@@ -87,7 +87,7 @@ final class JitTokenVerifier
         $this->orgId = $slug;
         $this->clock = $clock === null ? static fn (): float => microtime(true) : \Closure::fromCallable($clock);
         $this->jwks = new JwksCache($this->issuer, $fetch ?? static function (string $url): mixed {
-            return (new HttpClient(''))->request('GET', $url, auth: false);
+            return (new HttpClient(''))->request('GET', $url, auth: false, maxBody: HttpClient::MAX_METADATA_BYTES);
         }, $metadataBase ?? $base, $jwks, store: $keyStore);
     }
 
@@ -99,7 +99,7 @@ final class JitTokenVerifier
         return new self(
             $lumo->issuer(),
             $lumo->orgId,
-            static fn (string $url): mixed => $http->request('GET', $url, auth: false),
+            static fn (string $url): mixed => $http->request('GET', $url, auth: false, maxBody: HttpClient::MAX_METADATA_BYTES),
             clockSkew: $clockSkew,
             metadataBase: $http->baseUrl() . $http->orgPath(''),
             keyStore: $keyStore,
@@ -117,7 +117,7 @@ final class JitTokenVerifier
      *
      * @throws LumoAuthTokenError JIT_TOKEN_INVALID, JIT_TOKEN_NOT_FOR_CALLER, or the code of the key lookup (TOKEN_KEYS_UNAVAILABLE)
      */
-    public function verify(string $token, ?AccessTokenClaims $caller = null, ?float $now = null): JitTokenClaims
+    public function verify(#[\SensitiveParameter] string $token, ?AccessTokenClaims $caller = null, ?float $now = null): JitTokenClaims
     {
         $refuse = static fn (string $message, string $code = 'JIT_TOKEN_INVALID'): LumoAuthTokenError => new LumoAuthTokenError($message, $code);
         try {

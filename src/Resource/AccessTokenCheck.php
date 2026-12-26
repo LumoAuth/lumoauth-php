@@ -126,7 +126,7 @@ final class AccessTokenCheck
      * @throws LumoAuthTokenError the request carries no token (TOKEN_MISSING), the token is refused, a required
      *                            scope is missing (TOKEN_INSUFFICIENT_SCOPE), or the keys cannot be read (TOKEN_KEYS_UNAVAILABLE)
      */
-    public function authenticate(string $method, string $url, ?string $authorization, ?string $dpopProof = null): AccessTokenClaims
+    public function authenticate(string $method, string $url, #[\SensitiveParameter] ?string $authorization, ?string $dpopProof = null): AccessTokenClaims
     {
         [$scheme, $token] = self::credential($authorization);
         if ($token === null) {
@@ -143,7 +143,7 @@ final class AccessTokenCheck
      *
      * @throws LumoAuthTokenError
      */
-    public function verify(string $token, ?DpopRequest $dpop = null): AccessTokenClaims
+    public function verify(#[\SensitiveParameter] string $token, ?DpopRequest $dpop = null): AccessTokenClaims
     {
         $scheme = $dpop !== null && strcasecmp($dpop->scheme, 'DPoP') === 0 ? 'DPoP' : 'Bearer';
         $claims = $this->verifier->verify($token, $dpop);
@@ -166,7 +166,7 @@ final class AccessTokenCheck
      *
      * @throws LumoAuthTokenError
      */
-    public function check(string $token, ?DpopRequest $dpop = null): array
+    public function check(#[\SensitiveParameter] string $token, ?DpopRequest $dpop = null): array
     {
         return $this->verify($token, $dpop)->claims;
     }
@@ -188,7 +188,7 @@ final class AccessTokenCheck
      *
      * @return array{0: string, 1: ?string}
      */
-    public static function credential(?string $authorization): array
+    public static function credential(#[\SensitiveParameter] ?string $authorization): array
     {
         if ($authorization === null || preg_match('/\A(Bearer|DPoP) +(\S+)\s*\z/i', $authorization, $m) !== 1) {
             return ['Bearer', null];

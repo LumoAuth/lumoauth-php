@@ -15,6 +15,7 @@ use LumoAuth\Error\LumoAuthNetworkError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Env;
 use LumoAuth\Http\HttpClient;
+use LumoAuth\Input;
 use LumoAuth\Jose\Jwk;
 use LumoAuth\Jose\SigningKey;
 use LumoAuth\Routes;
@@ -154,7 +155,7 @@ final class Agents
             throw new LumoAuthValidationError('connectionId is required.');
         }
         [$method, $path] = $this->http->route(Routes::AGENTS_GET_CONNECTION_TOKEN, ['connectionId' => $connectionId]);
-        $body = json_encode($userId !== null && $userId !== '' ? ['user_id' => $userId] : new \stdClass(), JSON_THROW_ON_ERROR);
+        $body = json_encode(Input::given($userId, 'userId') !== null ? ['user_id' => $userId] : new \stdClass(), JSON_THROW_ON_ERROR);
         $answer = $this->http->request($method, $path, headers: ['Content-Type' => 'application/json'], rawBody: $body);
         if (!is_array($answer) || !is_string($answer['access_token'] ?? null)) {
             throw new LumoAuthValidationError('Unexpected token vault response: no access_token.');
@@ -219,10 +220,10 @@ final class Agents
      *         unknown agent, an inactive agent and a token that failed verification)
      * @throws \LumoAuth\Error\LumoAuthBudgetExceededError 429 `budget_exceeded`
      */
-    public function attest(?string $agentId, string $attestationToken, ?array $scopes = null, ?DpopProofSigner $dpop = null): array
+    public function attest(?string $agentId, #[\SensitiveParameter] string $attestationToken, ?array $scopes = null, ?DpopProofSigner $dpop = null): array
     {
         // Null or an empty string: the agent ID of the environment.
-        $agentId = trim((string) $agentId) !== '' ? (string) $agentId : (string) Env::get('LUMOAUTH_AGENT_ID');
+        $agentId = Input::given($agentId, 'agentId') ?? (string) Env::get('LUMOAUTH_AGENT_ID');
         if (trim($agentId) === '') {
             throw new LumoAuthValidationError('agentId is required: pass it, or set LUMOAUTH_AGENT_ID.');
         }

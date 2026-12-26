@@ -11,6 +11,7 @@ use LumoAuth\Error\LumoAuthApprovalNotDeliveredError;
 use LumoAuth\Error\LumoAuthApprovalTimeoutError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
+use LumoAuth\Input;
 use LumoAuth\Routes;
 
 /**
@@ -49,7 +50,7 @@ final class Approvals
      * Create an approval request. A portal test token is refused with 403
      * `test_token_not_accepted`.
      *
-     * Without $onBehalfOf (null or an empty string) the request goes to the agent's
+     * Without $onBehalfOf (null) the request goes to the agent's
      * owner, and no `on_behalf_of` member is sent. The answer then holds `delivery` (a
      * list such as `['inbox', 'push']`) and `approval_url`, the page where the owner
      * answers. With $onBehalfOf (the e-mail address or ID of a user) the request goes to
@@ -76,7 +77,7 @@ final class Approvals
      * @param array<string, mixed>|null $authorizationDetails one object, never a list
      * @return array<string, mixed>
      *
-     * @throws LumoAuthValidationError before any request for an empty task ID or reason, an unknown impact,
+     * @throws LumoAuthValidationError before any request for an empty task ID, reason or $onBehalfOf, an unknown impact,
      *                                 $authorizationDetails that is a list, or $expiresIn below 1
      * @throws LumoAuthApprovalNotDeliveredError on 428
      */
@@ -98,7 +99,7 @@ final class Approvals
             throw new LumoAuthValidationError('expiresIn must be a positive number of seconds.');
         }
         $body = ['task_id' => $taskId, 'reason' => $reason, 'impact' => $impact];
-        if ($onBehalfOf !== null && $onBehalfOf !== '') {
+        if (Input::given($onBehalfOf, 'onBehalfOf') !== null) {
             // Without the member LumoAuth asks the agent's owner.
             $body['on_behalf_of'] = $onBehalfOf;
         }
@@ -134,7 +135,7 @@ final class Approvals
     }
 
     /** @return array<string, mixed> */
-    public function status(string $token): array
+    public function status(#[\SensitiveParameter] string $token): array
     {
         return (array) $this->http->call(Routes::APPROVALS_STATUS, ['token' => $token]);
     }
@@ -146,7 +147,7 @@ final class Approvals
      *
      * @return array<string, mixed> the last status (`status` stays `pending` on timeout)
      */
-    public function wait(string $token, float $pollIntervalS = 1.5, float $timeoutS = 90.0): array
+    public function wait(#[\SensitiveParameter] string $token, float $pollIntervalS = 1.5, float $timeoutS = 90.0): array
     {
         if ($token === '') {
             throw new LumoAuthValidationError('The approval token is empty.');
@@ -311,7 +312,7 @@ final class Approvals
      *
      * @throws LumoAuthValidationError before any request for an empty token and for an amount that is a number
      */
-    public function redeem(string $token, ?string $callSha256 = null, string|int|float|null $amount = null, ?string $currency = null, ?array $call = null): ApprovalRedemption
+    public function redeem(#[\SensitiveParameter] string $token, ?string $callSha256 = null, string|int|float|null $amount = null, ?string $currency = null, ?array $call = null): ApprovalRedemption
     {
         if ($token === '') {
             throw new LumoAuthValidationError('The approval token is empty.');
@@ -334,7 +335,7 @@ final class Approvals
         }
         [$method, $path] = $this->http->route(Routes::APPROVALS_REDEEM, ['token' => $token]);
         // An empty body is the JSON object {}, never the list [].
-        $response = $this->http->request($method, $path, headers: ['Content-Type' => 'application/json'], raw: true, rawBody: json_encode((object) $body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+        $response = $this->http->request($method, $path, headers: ['Content-Type' => 'application/json'], raw: true, rawBody: json_encode((object) $body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), maxBody: HttpClient::MAX_BODY_BYTES);
         $answer = $this->http->handle($response);
         if ($response->getStatusCode() !== 200 || !is_array($answer) || ($answer['redeemed'] ?? null) !== true) {
             throw new LumoAuthApprovalDeniedError('LumoAuth did not confirm the redemption of the approval. Do not run the action.');
@@ -407,7 +408,7 @@ final class Approvals
      * @param array<string, mixed> $last    the last status answer
      * @param array<string, mixed> $created the create answer
      */
-    private static function result(string $status, array $last, array $created, string $token, string $taskId, ?string $callSha256 = null, ?ApprovalRedemption $redemption = null): ApprovalResult
+    private static function result(string $status, array $last, array $created, #[\SensitiveParameter] string $token, string $taskId, ?string $callSha256 = null, ?ApprovalRedemption $redemption = null): ApprovalResult
     {
         $text = static fn (array $from, string $key): ?string => is_string($from[$key] ?? null) && $from[$key] !== '' ? $from[$key] : null;
         $int = static fn (array $from, string $key): ?int => is_int($from[$key] ?? null) ? $from[$key] : null;

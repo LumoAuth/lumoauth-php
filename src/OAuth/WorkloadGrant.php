@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace LumoAuth\OAuth;
 
+use LumoAuth\HidesSecrets;
+
 /**
  * The answer of Auth::requestWorkloadGrant(): a Workload Authorization Grant
  * (draft-carleton-workload-authz-grant-02).
@@ -14,16 +16,23 @@ namespace LumoAuth\OAuth;
  * can be used once, so do not store it and do not log it. `$scope` is what LumoAuth
  * asserted in it, when the organization lists scopes for that server. `$audience` is
  * the authorization server that it was requested for.
+ *
+ * @property-read string $grant
  */
 final class WorkloadGrant
 {
+    use HidesSecrets;
+
+    private const HIDDEN = ['grant'];
+
     public function __construct(
         #[\SensitiveParameter]
-        public readonly string $grant,
+        string $grant,
         public readonly ?int $expiresIn = null,
         public readonly ?string $scope = null,
         public readonly string $audience = '',
     ) {
+        $this->hide(['grant' => $grant]);
     }
 
     /**

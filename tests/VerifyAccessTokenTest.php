@@ -9,6 +9,7 @@ use LumoAuth\Dpop\DpopProofSigner;
 use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthTokenError;
 use LumoAuth\Jose\Base64Url;
+use LumoAuth\Jose\Jwk;
 use LumoAuth\Jose\Jws;
 use LumoAuth\Jose\SigningKey;
 use LumoAuth\Tests\Support\ContractFiles;
@@ -81,6 +82,12 @@ final class VerifyAccessTokenTest extends TestCase
         yield 'no sub' => [self::token(['sub' => '']), 'TOKEN_MISSING_CLAIM'];
         yield 'test token' => [self::token(['token_use' => 'test']), 'TOKEN_TEST_TOKEN'];
         yield 'forged' => [self::token([], ['typ' => 'at+jwt'], $other), 'TOKEN_BAD_SIGNATURE'];
+        yield 'bound to a client certificate' => [self::token(['cnf' => ['x5t#S256' => 'bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg2']]), 'TOKEN_UNSUPPORTED_BINDING'];
+        yield 'bound to a key by value' => [self::token(['cnf' => ['jwk' => ['kty' => 'EC']]]), 'TOKEN_UNSUPPORTED_BINDING'];
+        yield 'an empty jkt' => [self::token(['cnf' => ['jkt' => '']]), 'TOKEN_UNSUPPORTED_BINDING'];
+        yield 'a jkt that is not text' => [self::token(['cnf' => ['jkt' => ['x']]]), 'TOKEN_UNSUPPORTED_BINDING'];
+        yield 'an empty cnf' => [self::token(['cnf' => new \stdClass()]), 'TOKEN_UNSUPPORTED_BINDING'];
+        yield 'a cnf that is not an object' => [self::token(['cnf' => 'x5t']), 'TOKEN_UNSUPPORTED_BINDING'];
         yield 'unknown kid' => [self::token([], ['typ' => 'at+jwt', 'kid' => 'nope']), 'TOKEN_UNKNOWN_KEY'];
         yield 'malformed' => ['abc.def', 'TOKEN_MALFORMED'];
         yield 'empty' => ['', 'TOKEN_MISSING'];
@@ -100,6 +107,28 @@ final class VerifyAccessTokenTest extends TestCase
             self::assertSame($code, $e->errorCode, $e->getMessage());
             self::assertStringStartsWith('Bearer realm="api", error="invalid_token"', $e->challenge());
         }
+    }
+
+    public function testAProofKeyIsComparedBeforeItIsUsed(): void
+    {
+        // An RSA key of 16384 bits: a signature check with it is work that the caller chooses.
+        $large = ['kty' => 'RSA', 'e' => 'AQAB', 'n' => Base64Url::encode("\xff" . str_repeat("\x5a", 2046) . "\x01")];
+        $url = 'https://mcp.example.com/mcp';
+        $proof = static fn (array $jwk): string => Base64Url::encode((string) json_encode(['typ' => 'dpop+jwt', 'alg' => 'RS256', 'jwk' => $jwk])) . '.' . Base64Url::encode('{"jti":"0123456789abcdef"}') . '.' . Base64Url::encode(str_repeat('x', 2048));
+        $code = function (string $jkt, array $jwk) use ($proof, $url): string {
+            try {
+                $this->verifier()->verify(self::token(['cnf' => ['jkt' => $jkt]]), new DpopRequest('GET', $url, $proof($jwk)));
+            } catch (LumoAuthTokenError $e) {
+                return $e->errorCode . ' ' . $e->getMessage();
+            }
+
+            return 'accepted';
+        };
+        self::assertStringStartsWith('DPOP_KEY_MISMATCH', $code('another', $large));
+        // Also with the thumbprint of the token, a key of this size is refused before it is used.
+        $answer = $code(Jwk::thumbprint($large), $large);
+        self::assertStringStartsWith('DPOP_INVALID', $answer);
+        self::assertStringContainsString('2048 to 8192 bits', $answer);
     }
 
     public function testDpopBoundTokens(): void

@@ -17,6 +17,10 @@ final class Jwk
     /** Algorithms that a signature check accepts. */
     public const ASYMMETRIC_ALGS = ['ES256', 'ES384', 'ES512', 'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'EdDSA'];
 
+    public const RSA_MIN_BITS = 2048;
+    /** A check with a longer key costs much time. */
+    public const RSA_MAX_BITS = 8192;
+
     /** Members that never appear in a public JWK (RFC 7518 section 6). */
     private const PRIVATE_MEMBERS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'oth', 'k'];
     /** @var array<string, string> */
@@ -53,7 +57,7 @@ final class Jwk
     /**
      * Whether $signature is a valid $alg signature of $data under the public $jwk.
      * A JWK that does not fit $alg (wrong kty or curve, an `alg` member that names
-     * another algorithm, an RSA key under 2048 bits) or that carries a private member
+     * another algorithm, an RSA key outside 2048 to 8192 bits) or that carries a private member
      * is refused with an exception, not with false.
      *
      * @param array<string, mixed> $jwk
@@ -110,8 +114,8 @@ final class Jwk
         }
         $n = ltrim(Base64Url::decode($jwk['n']), "\x00");
         $bits = strlen($n) * 8 - (8 - strlen(decbin(ord($n[0] ?? "\x00"))));
-        if ($bits < 2048) {
-            throw new LumoAuthValidationError('RSA keys must be at least 2048 bits.');
+        if ($bits < self::RSA_MIN_BITS || $bits > self::RSA_MAX_BITS) {
+            throw new LumoAuthValidationError('RSA keys must have 2048 to 8192 bits.');
         }
         $key = self::openssl(Der::rsaPublicKeyPem($n, Base64Url::decode($jwk['e'])));
         if (str_starts_with($alg, 'PS')) {
@@ -127,7 +131,7 @@ final class Jwk
         return $result === 1;
     }
 
-    private static function openssl(string $pem): \OpenSSLAsymmetricKey
+    private static function openssl(#[\SensitiveParameter] string $pem): \OpenSSLAsymmetricKey
     {
         $key = openssl_pkey_get_public($pem);
         if ($key === false) {

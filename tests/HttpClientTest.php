@@ -232,7 +232,9 @@ final class HttpClientTest extends TestCase
             self::fail('expected network error');
         } catch (LumoAuthNetworkError $e) {
             self::assertStringContainsString('dns', $e->getMessage());
-            self::assertInstanceOf(FakeTransportException::class, $e->getPrevious());
+            // A copy without the request: the exception of an HTTP client holds the credential headers.
+            self::assertSame(\RuntimeException::class, $e->getPrevious()::class);
+            self::assertSame(FakeTransportException::class . ': dns', $e->getPrevious()->getMessage());
         }
     }
 

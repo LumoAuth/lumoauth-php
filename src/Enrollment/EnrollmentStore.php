@@ -162,6 +162,9 @@ final class EnrollmentStore
         if (!is_file($paths['json'])) {
             return null;
         }
+        // The JSON file says where the client assertion goes, so nobody else may write it.
+        self::assertPrivate($paths['dir'], 'directory', '700');
+        self::assertPrivate($paths['json'], 'file', '600');
         $json = @file_get_contents($paths['json']);
         $record = is_string($json) ? json_decode($json, true) : null;
         if (!is_array($record) || array_is_list($record)) {
@@ -183,7 +186,7 @@ final class EnrollmentStore
         if (!is_file($keyPath)) {
             throw new LumoAuthConfigError(sprintf('The key file %s of the stored enrollment is missing. Enroll again with replace: true.', $keyPath));
         }
-        self::assertPrivate($keyPath);
+        self::assertPrivate($keyPath, 'key file', '600');
         $pem = @file_get_contents($keyPath);
         try {
             $key = SigningKey::fromPem(is_string($pem) ? $pem : '', kid: $record['key_id']);
@@ -295,19 +298,19 @@ final class EnrollmentStore
         }
     }
 
-    /** Refuse a key file that the group or others can read or write, or that another user owns. */
-    private static function assertPrivate(string $keyPath): void
+    /** Refuse a file or a directory that the group or others can read or write, or that another user owns. */
+    private static function assertPrivate(string $path, string $what, string $chmod): void
     {
         if (!self::hasFileModes()) {
             return;
         }
-        clearstatcache(true, $keyPath);
-        $mode = fileperms($keyPath);
+        clearstatcache(true, $path);
+        $mode = fileperms($path);
         if ($mode === false || ($mode & 0077) !== 0) {
-            throw new LumoAuthConfigError(sprintf('The key file %s can be read by other users. Run chmod 600 %s, and enroll again when another user may have read it.', $keyPath, $keyPath));
+            throw new LumoAuthConfigError(sprintf('The %1$s %2$s is open to other users. Run chmod %3$s %2$s, and enroll again when another user may have read or changed it.', $what, $path, $chmod));
         }
-        if (!self::ownedByThisUser($keyPath)) {
-            throw new LumoAuthConfigError(sprintf('The key file %s belongs to another user. The agent must run as the user who enrolled it. The file needs that owner and chmod 600.', $keyPath));
+        if (!self::ownedByThisUser($path)) {
+            throw new LumoAuthConfigError(sprintf('The %s %s belongs to another user. The agent must run as the user who enrolled it. It needs that owner and chmod %s.', $what, $path, $chmod));
         }
     }
 

@@ -18,11 +18,14 @@ use LumoAuth\Error\LumoAuthPermissionDeniedError;
 use LumoAuth\Error\LumoAuthRateLimitError;
 use LumoAuth\Error\LumoAuthTooManyPendingApprovalsError;
 use LumoAuth\Error\LumoAuthValidationError;
+use LumoAuth\Input;
 use LumoAuth\Routes;
+use LumoAuth\Secret;
 use LumoAuth\TraceContext;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
+use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\StreamFactoryInterface;
 
@@ -75,16 +78,28 @@ final class HttpClient
         'too_many_pending_approvals' => LumoAuthTooManyPendingApprovalsError::class,
     ];
 
+    /** Headers whose value is a credential. */
+    private const CREDENTIAL_HEADERS = ['authorization', 'x-api-key', 'agent-auth', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'];
+
     /** The path segment that names the organization on the platform host. A custom domain has none. */
     private const ORG_SEGMENT = '/orgs/{orgId}';
+
+    /** The most bytes that the SDK reads of an answer, counted after decompression. */
+    public const MAX_BODY_BYTES = 33_554_432;
+    /** The most bytes of a discovery document, a key set or another metadata document. */
+    public const MAX_METADATA_BYTES = 1_048_576;
+    /** Seconds until a discovered client gives up on a request, the body included. */
+    private const TIMEOUT = 30;
+    private const CONNECT_TIMEOUT = 10;
 
     private readonly string $baseUrl;
     private readonly ?string $customDomain;
     private readonly ClientInterface $client;
     private readonly RequestFactoryInterface $requestFactory;
     private readonly StreamFactoryInterface $streamFactory;
-    /** @var (\Closure(): ?string)|null */
-    private readonly ?\Closure $tokenProvider;
+    private readonly ?Secret $apiKey;
+    /** Holds a `\Closure(): ?string`: a closure can hold the token itself. */
+    private readonly ?Secret $tokenProvider;
     private ?DpopProofSigner $dpop = null;
     /** @var (\Closure(): ?string)|null */
     private readonly ?\Closure $traceparentProvider;
@@ -98,12 +113,14 @@ final class HttpClient
      * @param string|null $customDomain the organization's own domain (`auth.acme.com` or `https://auth.acme.com`);
      *                                  when it is set, it replaces $baseUrl for every request
      *
-     * @throws LumoAuthConfigError when $customDomain is not a host name or an https:// origin
+     * @throws LumoAuthConfigError when $customDomain is not a host name or an https:// origin, and when $apiKey holds
+     *                             a line break, another control character or a character outside ASCII
      */
     public function __construct(
         string $baseUrl,
         private readonly ?string $orgId = null,
-        private readonly ?string $apiKey = null,
+        #[\SensitiveParameter]
+        ?string $apiKey = null,
         ?callable $tokenProvider = null,
         ?ClientInterface $client = null,
         ?RequestFactoryInterface $requestFactory = null,
@@ -111,12 +128,13 @@ final class HttpClient
         ?string $customDomain = null,
         ?callable $traceparentProvider = null,
     ) {
+        $this->apiKey = Secret::of(Input::credential($apiKey === '' ? null : $apiKey, 'The API key'));
         $this->traceparentProvider = $traceparentProvider === null ? null : \Closure::fromCallable($traceparentProvider);
         $this->customDomain = self::normalizeCustomDomain($customDomain);
         // A custom domain wins: the base URL is not used for any request.
         $this->baseUrl = $this->customDomain ?? rtrim($baseUrl, '/');
-        $this->tokenProvider = $tokenProvider === null ? null : \Closure::fromCallable($tokenProvider);
-        $this->client = $client ?? self::discoverClient();
+        $this->tokenProvider = $tokenProvider === null ? null : Secret::of(\Closure::fromCallable($tokenProvider));
+        $this->client = $client === null ? self::discoverClient() : self::withoutRedirects($client);
         $this->requestFactory = $requestFactory ?? Psr17FactoryDiscovery::findRequestFactory();
         $this->streamFactory = $streamFactory ?? Psr17FactoryDiscovery::findStreamFactory();
     }
@@ -191,15 +209,27 @@ final class HttpClient
 
     public function apiKey(): ?string
     {
-        return $this->apiKey !== null && $this->apiKey !== '' ? $this->apiKey : null;
+        return $this->apiKey?->reveal();
     }
 
-    /** The bearer token the client would send now, if any. */
+    /**
+     * The bearer token the client would send now, if any.
+     *
+     * @throws LumoAuthValidationError when the token provider returns an empty token
+     * @throws LumoAuthConfigError     when the token holds a line break, another control character or a character outside ASCII
+     */
     public function currentToken(): ?string
     {
-        $t = $this->tokenProvider === null ? null : ($this->tokenProvider)();
+        $t = $this->tokenProvider === null ? null : ($this->tokenProvider->reveal())();
+        if (!is_string($t)) {
+            return null;
+        }
+        if (trim($t) === '') {
+            // Never the API key in place of a token that is missing.
+            throw new LumoAuthValidationError('The token provider returned an empty token. Return null when there is no token.');
+        }
 
-        return is_string($t) && $t !== '' ? $t : null;
+        return Input::credential($t, 'The token of the token provider');
     }
 
     /**
@@ -213,7 +243,7 @@ final class HttpClient
             return '/api/v1' . $path;
         }
 
-        return '/orgs/' . rawurlencode($this->requireOrgId('this call')) . '/api/v1' . $path;
+        return '/orgs/' . rawurlencode(Input::pathSegment($this->requireOrgId('this call'), 'orgId')) . '/api/v1' . $path;
     }
 
     /**
@@ -228,8 +258,10 @@ final class HttpClient
      *
      * @param array<string, string|int> $pathParams
      * @return array{0: string, 1: string}
+     *
+     * @throws LumoAuthValidationError when a path parameter is `.` or `..`
      */
-    public function route(string $route, array $pathParams = []): array
+    public function route(string $route, #[\SensitiveParameter] array $pathParams = []): array
     {
         [$method, $template] = Routes::get($route);
         if ($this->customDomain !== null && str_starts_with($template, self::ORG_SEGMENT . '/')) {
@@ -239,11 +271,16 @@ final class HttpClient
             $pathParams['orgId'] = $this->requireOrgId("'$route'");
         }
 
+        foreach ($pathParams as $name => $value) {
+            Input::pathSegment($value, $name);
+        }
+
         return [$method, Routes::buildPath($template, $pathParams)];
     }
 
     /**
-     * Invoke a route from the registry.
+     * Invoke a route from the registry. The address is marked as sensitive, because the
+     * path of an approval holds the approval token.
      *
      * @param array<string, string|int> $pathParams
      * @param array<string, mixed>|null $json    JSON body
@@ -251,7 +288,7 @@ final class HttpClient
      * @param array<string, string|int|null> $query
      * @param array<string, string> $headers
      */
-    public function call(string $route, array $pathParams = [], ?array $json = null, ?array $form = null, array $query = [], array $headers = [], bool $auth = true, ?DpopProofSigner $dpop = null, ?\Closure $prepare = null): mixed
+    public function call(string $route, #[\SensitiveParameter] array $pathParams = [], #[\SensitiveParameter] ?array $json = null, #[\SensitiveParameter] ?array $form = null, array $query = [], #[\SensitiveParameter] array $headers = [], bool $auth = true, ?DpopProofSigner $dpop = null, ?\Closure $prepare = null): mixed
     {
         [$method, $path] = $this->route($route, $pathParams);
 
@@ -267,11 +304,11 @@ final class HttpClient
      * @param array<string, mixed> $json
      * @return array<string, mixed>
      */
-    public function callDecision(string $route, array $pathParams, array $json): array
+    public function callDecision(string $route, #[\SensitiveParameter] array $pathParams, #[\SensitiveParameter] array $json): array
     {
         [$method, $path] = $this->route($route, $pathParams);
         /** @var ResponseInterface $response */
-        $response = $this->request($method, $path, $json, raw: true);
+        $response = $this->request($method, $path, $json, raw: true, maxBody: self::MAX_BODY_BYTES);
         if ($response->getStatusCode() === 403) {
             $body = self::parseBody($response);
             if (is_array($body) && array_key_exists('allowed', $body) && $body['allowed'] === false) {
@@ -310,8 +347,10 @@ final class HttpClient
      * @param (\Closure(): array{0: array<string, string>, 1: array<string, string>})|null $prepare builds the form body
      *                                   and its extra headers for every attempt (wins over $form), so that a single-use
      *                                   client assertion is signed again for the retry
+     * @param int|null $maxBody the most bytes of the answer; a longer answer throws LumoAuthNetworkError. Null means
+     *                          MAX_BODY_BYTES, and with $raw that the body is not read here
      */
-    public function request(string $method, string $pathOrUrl, ?array $json = null, ?array $form = null, array $query = [], array $headers = [], bool $auth = true, bool $raw = false, ?string $rawBody = null, ?DpopProofSigner $dpop = null, ?\Closure $prepare = null): mixed
+    public function request(string $method, #[\SensitiveParameter] string $pathOrUrl, #[\SensitiveParameter] ?array $json = null, #[\SensitiveParameter] ?array $form = null, array $query = [], #[\SensitiveParameter] array $headers = [], bool $auth = true, bool $raw = false, #[\SensitiveParameter] ?string $rawBody = null, ?DpopProofSigner $dpop = null, ?\Closure $prepare = null, ?int $maxBody = null): mixed
     {
         // One request is one public call at least: a token that the token provider
         // fetches for it, and a retry with a DPoP nonce, carry the same trace ID.
@@ -322,7 +361,7 @@ final class HttpClient
             }
         }
 
-        return $this->traced(fn (): mixed => $this->send($method, $pathOrUrl, $json, $form, $query, $headers, $auth, $raw, $rawBody, $dpop, $prepare), $own);
+        return $this->traced(fn (): mixed => $this->send($method, $pathOrUrl, $json, $form, $query, $headers, $auth, $raw, $rawBody, $dpop, $prepare, $maxBody ?? ($raw ? null : self::MAX_BODY_BYTES)), $own);
     }
 
     /**
@@ -331,7 +370,7 @@ final class HttpClient
      * @param array<string, string|int|null> $query
      * @param array<string, string> $headers
      */
-    private function send(string $method, string $pathOrUrl, ?array $json, ?array $form, array $query, array $headers, bool $auth, bool $raw, ?string $rawBody, ?DpopProofSigner $dpop, ?\Closure $prepare): mixed
+    private function send(string $method, #[\SensitiveParameter] string $pathOrUrl, #[\SensitiveParameter] ?array $json, #[\SensitiveParameter] ?array $form, array $query, #[\SensitiveParameter] array $headers, bool $auth, bool $raw, #[\SensitiveParameter] ?string $rawBody, ?DpopProofSigner $dpop, ?\Closure $prepare, ?int $maxBody): mixed
     {
         [$url, $ownOrigin] = $this->address($pathOrUrl);
         if ($auth && !$ownOrigin) {
@@ -360,9 +399,9 @@ final class HttpClient
                 $headers['Authorization'] = DpopProofSigner::SCHEME . ' ' . $token;
             } elseif ($token !== null) {
                 $headers['Authorization'] = 'Bearer ' . $token;
-            } elseif ($this->apiKey !== null && $this->apiKey !== '') {
+            } elseif ($this->apiKey !== null) {
                 // The server accepts API keys via X-API-Key, leaving Authorization free for bearer tokens.
-                $headers['X-API-Key'] = $this->apiKey;
+                $headers['X-API-Key'] = $this->apiKey->reveal();
             }
         }
         if (!isset($normalized['accept'])) {
@@ -403,6 +442,12 @@ final class HttpClient
                 $body = http_build_query($preparedForm, '', '&', PHP_QUERY_RFC3986);
             }
             foreach ($sendHeaders as $name => $value) {
+                if (in_array(strtolower($name), self::CREDENTIAL_HEADERS, true)) {
+                    Input::credential((string) $value, sprintf('The value of the %s header', $name));
+                } elseif (preg_match('/[\x00-\x08\x0a-\x1f\x7f]/', (string) $value) === 1) {
+                    // A PSR-7 implementation quotes the value in its own error.
+                    throw new LumoAuthValidationError(sprintf('The value of the %s header holds a line break or another control character.', $name));
+                }
                 $request = $request->withHeader($name, $value);
             }
             if ($addProof) {
@@ -414,7 +459,10 @@ final class HttpClient
             try {
                 $response = $this->client->sendRequest($request);
             } catch (ClientExceptionInterface $e) {
-                throw new LumoAuthNetworkError(sprintf('Request to %s failed: %s', $url, $e->getMessage()), $e);
+                throw $this->networkError($request, null, $e);
+            }
+            if ($maxBody !== null || ($addProof && $response->getStatusCode() === 400)) {
+                $response = $this->readBody($request, $response, $maxBody ?? self::MAX_BODY_BYTES);
             }
             if (!$addProof) {
                 break;
@@ -429,6 +477,115 @@ final class HttpClient
     }
 
     /**
+     * $response with its body read into memory, $limit bytes at most.
+     *
+     * @throws LumoAuthNetworkError when the body is longer, and when the connection breaks while it is read
+     */
+    private function readBody(#[\SensitiveParameter] RequestInterface $request, ResponseInterface $response, int $limit): ResponseInterface
+    {
+        $body = $response->getBody();
+        $text = '';
+        try {
+            if ($body->isSeekable()) {
+                $body->rewind();
+            }
+            while (strlen($text) <= $limit && !$body->eof()) {
+                $text .= $body->read(65_536);
+            }
+        } catch (\RuntimeException $e) {
+            throw $this->networkError($request, 'the answer could not be read.', $e);
+        }
+        if (strlen($text) > $limit) {
+            $body->close();
+            throw $this->networkError($request, sprintf('the answer is longer than %d bytes.', $limit));
+        }
+
+        return $response->withBody($this->streamFactory->createStream($text));
+    }
+
+    /**
+     * The error of a request without a usable answer. A path may hold a token (the approval
+     * routes), and the exception of a PSR-18 client holds the request with its credential
+     * headers. So the text names the method, the origin and the shape of the path, and the
+     * previous exception is a copy with the class name and the cleaned message only.
+     */
+    private function networkError(#[\SensitiveParameter] RequestInterface $request, ?string $what, #[\SensitiveParameter] ?\Throwable $cause = null): LumoAuthNetworkError
+    {
+        $previous = null;
+        if ($cause !== null) {
+            $message = $this->withoutSecrets($cause->getMessage(), $request);
+            $what ??= $message;
+            $previous = new \RuntimeException($cause::class . ': ' . $message, (int) $cause->getCode());
+        }
+
+        return new LumoAuthNetworkError(sprintf('%s %s failed: %s', $request->getMethod(), $this->shape((string) $request->getUri()), $what), $previous);
+    }
+
+    /** $text of an HTTP client, with the shape of each URL and without the secrets of $request. */
+    private function withoutSecrets(#[\SensitiveParameter] string $text, #[\SensitiveParameter] RequestInterface $request): string
+    {
+        $text = (string) preg_replace_callback('#https?://[^\s"\'<>`]+#i', function (array $m): string {
+            $url = rtrim($m[0], '.,;:)]}');
+
+            return $this->shape($url) . substr($m[0], strlen($url));
+        }, $text);
+        $uri = $request->getUri();
+        $secrets = [$uri->getQuery(), $uri->getUserInfo()];
+        $shown = explode('/', $this->shape((string) $uri));
+        foreach (explode('/', $uri->getPath()) as $segment) {
+            if (!in_array($segment, $shown, true)) {
+                array_push($secrets, $segment, rawurldecode($segment));
+            }
+        }
+        foreach (self::CREDENTIAL_HEADERS as $name) {
+            foreach ($request->getHeader($name) as $value) {
+                array_push($secrets, $value, ...explode(' ', $value, 2));
+            }
+        }
+        $secrets = array_diff(array_filter($secrets, static fn (string $s): bool => strlen($s) > 3), ['Bearer', 'DPoP', 'Basic', 'AAuth']);
+        usort($secrets, static fn (string $a, string $b): int => strlen($b) <=> strlen($a));
+
+        return str_replace($secrets, '[hidden]', $text);
+    }
+
+    /**
+     * $url for an error message: the origin and the shape of the path. A route of the SDK
+     * is shown with its placeholders, such as `/approvals/{token}/status`. In another path
+     * a segment that is not a plain word becomes `{…}`. The query is not shown.
+     */
+    private function shape(#[\SensitiveParameter] string $url): string
+    {
+        $parts = parse_url($url);
+        if (!is_array($parts) || !isset($parts['host'])) {
+            return 'a URL';
+        }
+        $origin = ($parts['scheme'] ?? 'https') . '://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '');
+        $path = $parts['path'] ?? '';
+        $org = rawurlencode((string) $this->orgId);
+        $best = null;
+        if (self::origin($origin) === self::origin($this->baseUrl)) {
+            foreach (Routes::ROUTES as [, $template]) {
+                $template = $this->customDomain !== null && str_starts_with($template, '/orgs/{orgId}/') ? substr($template, strlen('/orgs/{orgId}')) : $template;
+                $pattern = preg_replace('/\\\\\{[^}]+\\\\\}/', '[^/]+', preg_quote($template, '#'));
+                // The route with the fewest placeholders is the one that was called.
+                if (preg_match('#^' . $pattern . '$#D', $path) === 1 && ($best === null || substr_count($template, '{') < substr_count($best, '{'))) {
+                    $best = $template;
+                }
+            }
+        }
+        if ($best !== null) {
+            $path = $org !== '' && str_starts_with($path, '/orgs/' . $org . '/') ? str_replace('{orgId}', $org, $best) : $best;
+        } else {
+            $path = implode('/', array_map(
+                static fn (string $s): string => $s === '' || $s === $org || preg_match('/\A(?:[a-z.][a-z._-]{0,31}\d?|v\d{1,2})\z/', $s) === 1 ? $s : '{…}',
+                explode('/', $path),
+            ));
+        }
+
+        return $origin . $path . (isset($parts['query']) ? '?…' : '');
+    }
+
+    /**
      * An agent API key (`agk_…`) does not expire, so it never stands in for a token:
      * it is refused as `subject_token`, `actor_token` or `assertion` of a form, and
      * no request to another origin carries one in `Authorization`, `X-API-Key` or a
@@ -439,7 +596,7 @@ final class HttpClient
      *
      * @throws LumoAuthConfigError before the request is made
      */
-    private static function refuseAgentKey(array $form, array $credentials, bool $ownOrigin): void
+    private static function refuseAgentKey(#[\SensitiveParameter] array $form, #[\SensitiveParameter] array $credentials, bool $ownOrigin): void
     {
         $isKey = static fn (mixed $value): bool => is_string($value) && preg_match('/(?:\A|\s)agk_/', $value) === 1;
         foreach (['subject_token', 'actor_token', 'assertion'] as $member) {
@@ -467,7 +624,7 @@ final class HttpClient
      *
      * @throws LumoAuthValidationError for any other address, before a request is made
      */
-    private function address(string $pathOrUrl): array
+    private function address(#[\SensitiveParameter] string $pathOrUrl): array
     {
         if (preg_match('/[\x00-\x20\x7f\\\\]/', $pathOrUrl) === 1) {
             throw new LumoAuthValidationError('The address of a request must not hold a backslash, a space or a control character.');
@@ -502,29 +659,79 @@ final class HttpClient
     }
 
     /**
-     * The PSR-18 client that discovery finds, set so that it follows no redirect. A
-     * redirect answer is then an error of the call. A client that follows a redirect
-     * to another host can send the API key and the request body there.
+     * The PSR-18 client that discovery finds, set so that it follows no redirect and
+     * gives up after TIMEOUT seconds. A redirect answer is then an error of the call.
      */
     private static function discoverClient(): ClientInterface
     {
-        return self::withoutRedirects(Psr18ClientDiscovery::find());
+        $client = Psr18ClientDiscovery::find();
+        if ($client::class === \GuzzleHttp\Client::class) {
+            return self::guzzle(method_exists($client, 'getConfig') ? (array) $client->getConfig() : []);
+        }
+
+        return self::withoutRedirects($client, ['max_duration' => self::TIMEOUT]);
     }
 
     /**
-     * $client, or a client of the same kind that follows no redirect. Symfony's PSR-18
-     * client follows 20 redirects by default; Guzzle's PSR-18 method follows none.
+     * A Guzzle client that follows no redirect, whichever of its methods sends the
+     * request. It has a time limit, and it stops an answer that is longer than
+     * MAX_BODY_BYTES while it arrives. It reads no compressed answer: the SDK never asks
+     * for one, and the size of the answer is then the size on the wire.
      *
      * @internal
+     * @param array<string, mixed> $config the configuration of another client, kept where it sets a time limit
      */
-    public static function withoutRedirects(ClientInterface $client): ClientInterface
+    public static function guzzle(array $config = []): \GuzzleHttp\Client
     {
-        $symfony = 'Symfony\Component\HttpClient\Psr18Client';
-        if ($client instanceof $symfony && class_exists('Symfony\Component\HttpClient\HttpClient')) {
-            return new $symfony(\Symfony\Component\HttpClient\HttpClient::create(['max_redirects' => 0]));
+        foreach (['timeout' => self::TIMEOUT, 'connect_timeout' => self::CONNECT_TIMEOUT] as $option => $seconds) {
+            $config[$option] = ($config[$option] ?? 0) ?: $seconds;
         }
 
-        return $client;
+        return new \GuzzleHttp\Client([
+            'allow_redirects' => false,
+            'decode_content' => false,
+            'progress' => static function (int|float $expected, int|float $received): void {
+                if ($received > self::MAX_BODY_BYTES) {
+                    throw new LumoAuthNetworkError(sprintf('The answer is longer than %d bytes.', self::MAX_BODY_BYTES));
+                }
+            },
+        ] + $config);
+    }
+
+    /**
+     * $client, set so that it follows no redirect. A client that follows a redirect to
+     * another host can send the API key and the request body there.
+     *
+     * Symfony's PSR-18 clients follow 20 redirects by default, and the options of a
+     * scoped client can say so again. They get `max_redirects: 0` on every request.
+     * Guzzle's PSR-18 method follows none. PSR-18 has no option for this, so any other
+     * client is used as it is.
+     *
+     * @internal
+     * @param array<string, mixed> $options more options for every request of a Symfony client
+     *
+     * @throws LumoAuthConfigError when a Symfony client cannot be set
+     */
+    public static function withoutRedirects(ClientInterface $client, array $options = []): ClientInterface
+    {
+        if (!in_array($client::class, ['Symfony\Component\HttpClient\Psr18Client', 'Symfony\Component\HttpClient\HttplugClient'], true)) {
+            return $client;
+        }
+        $copy = clone $client;
+        // Both classes are final, and withOptions() loses against the options of a scoped client.
+        $set = \Closure::bind(static function (object $copy) use ($options): bool {
+            if (!isset($copy->client) || !$copy->client instanceof \Symfony\Contracts\HttpClient\HttpClientInterface) {
+                return false;
+            }
+            $copy->client = new NoRedirectHttpClient($copy->client, $options);
+
+            return true;
+        }, null, $client::class);
+        if (!$set($copy)) {
+            throw new LumoAuthConfigError(sprintf('The SDK cannot switch off redirects in this version of %s. Pass another PSR-18 client as httpClient.', $client::class));
+        }
+
+        return $copy;
     }
 
     /**
@@ -566,6 +773,28 @@ final class HttpClient
     public function dpop(): ?DpopProofSigner
     {
         return $this->dpop;
+    }
+
+    /** @return array<string, mixed> the client without its API key and its tokens */
+    public function __debugInfo(): array
+    {
+        return [
+            'baseUrl' => $this->baseUrl,
+            'orgId' => $this->orgId,
+            'customDomain' => $this->customDomain,
+            'credential' => match (true) {
+                $this->tokenProvider !== null => 'token provider',
+                $this->apiKey !== null => 'API key',
+                default => null,
+            },
+            'dpop' => $this->dpop !== null,
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('An HttpClient holds credentials and cannot be serialized.');
     }
 
     public function handle(ResponseInterface $response): mixed

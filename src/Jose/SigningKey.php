@@ -6,10 +6,11 @@ namespace LumoAuth\Jose;
 
 use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthValidationError;
+use LumoAuth\Secret;
 
 /**
  * A private key that signs JWS (RFC 7515) with one algorithm: EC P-256, P-384 or
- * P-521 (ES256, ES384, ES512), RSA of at least 2048 bits (RS256 to RS512, PS256 to
+ * P-521 (ES256, ES384, ES512), RSA of 2048 to 8192 bits (RS256 to RS512, PS256 to
  * PS512) or Ed25519 (EdDSA). EC and RSA keys use ext-openssl, Ed25519 keys
  * ext-sodium. The signers of the SDK (client assertions, DPoP proofs, request
  * objects, attestation proofs) take one.
@@ -39,8 +40,8 @@ final class SigningKey
         public readonly ?string $kid,
         private readonly array $members,
         private readonly ?\OpenSSLAsymmetricKey $openssl,
-        #[\SensitiveParameter]
-        private readonly ?string $sodiumSecretKey,
+        /** Holds the secret key of an Ed25519 key. */
+        private readonly ?Secret $sodiumSecretKey,
         private readonly int $bits,
     ) {
     }
@@ -119,7 +120,7 @@ final class SigningKey
             'kty' => 'OKP',
             'crv' => 'Ed25519',
             'x' => Base64Url::encode(sodium_crypto_sign_publickey($pair)),
-        ], null, sodium_crypto_sign_secretkey($pair), 256);
+        ], null, Secret::of(sodium_crypto_sign_secretkey($pair)), 256);
     }
 
     /** The same key with another `kid`. */
@@ -187,7 +188,7 @@ final class SigningKey
     public function toPem(): string
     {
         if ($this->sodiumSecretKey !== null) {
-            $seed = substr($this->sodiumSecretKey, 0, 32);
+            $seed = substr($this->sodiumSecretKey->reveal(), 0, 32);
 
             return "-----BEGIN PRIVATE KEY-----\n" . chunk_split(base64_encode(self::PKCS8_ED25519_PREFIX . $seed), 64, "\n") . "-----END PRIVATE KEY-----\n";
         }
@@ -202,7 +203,7 @@ final class SigningKey
     public function sign(string $data): string
     {
         if ($this->alg === 'EdDSA') {
-            return sodium_crypto_sign_detached($data, (string) $this->sodiumSecretKey);
+            return sodium_crypto_sign_detached($data, (string) $this->sodiumSecretKey?->reveal());
         }
         $key = $this->openssl ?? throw new LumoAuthConfigError('The key has no OpenSSL handle.');
         $hash = 'sha' . substr($this->alg, 2);
@@ -222,6 +223,12 @@ final class SigningKey
     public function __debugInfo(): array
     {
         return ['alg' => $this->alg, 'kid' => $this->kid, 'thumbprint' => $this->thumbprint()];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('A SigningKey holds a private key and cannot be serialized.');
     }
 
     /** @internal */
@@ -251,8 +258,8 @@ final class SigningKey
         if (!$fits) {
             throw new LumoAuthValidationError(sprintf('"%s" does not fit this %s key.', $alg, $members['kty'] === 'EC' ? $members['crv'] : $members['kty']));
         }
-        if ($members['kty'] === 'RSA' && $bits < 2048) {
-            throw new LumoAuthValidationError('RSA keys must be at least 2048 bits.');
+        if ($members['kty'] === 'RSA' && ($bits < Jwk::RSA_MIN_BITS || $bits > Jwk::RSA_MAX_BITS)) {
+            throw new LumoAuthValidationError('RSA keys must have 2048 to 8192 bits.');
         }
     }
 

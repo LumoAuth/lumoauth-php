@@ -5,20 +5,31 @@ declare(strict_types=1);
 namespace LumoAuth\OAuth;
 
 use LumoAuth\Error\LumoAuthValidationError;
+use LumoAuth\HidesSecrets;
 
 /**
  * The answer of the pushed authorization request endpoint (RFC 9126 section 2.2):
  * the `request_uri` that stands for the stored request, valid for `$expiresIn`
  * seconds and once. Build the browser address with Auth::authorizationUrlForPushedRequest().
+ *
+ * @property-read string $requestUri
+ * @property-read array<string, mixed> $raw
  */
 final class PushedAuthorizationRequest
 {
+    use HidesSecrets;
+
+    private const HIDDEN = ['requestUri', 'raw'];
+
     /** @param array<string, mixed> $raw */
     public function __construct(
-        public readonly string $requestUri,
+        #[\SensitiveParameter]
+        string $requestUri,
         public readonly int $expiresIn,
-        public readonly array $raw,
+        #[\SensitiveParameter]
+        array $raw,
     ) {
+        $this->hide(['requestUri' => $requestUri, 'raw' => $raw]);
     }
 
     public static function fromArray(mixed $answer): self

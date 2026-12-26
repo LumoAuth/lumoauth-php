@@ -37,7 +37,7 @@ final class Jws
      *
      * @throws LumoAuthValidationError when it is not three base64url parts with a JSON object header and payload
      */
-    public static function split(string $token): array
+    public static function split(#[\SensitiveParameter] string $token): array
     {
         $parts = explode('.', $token);
         if (count($parts) !== 3 || $parts[0] === '' || $parts[1] === '' || $parts[2] === '') {

@@ -8,7 +8,9 @@ use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
+use LumoAuth\Input;
 use LumoAuth\Routes;
+use LumoAuth\Secret;
 use Psr\Http\Message\RequestInterface;
 
 /**
@@ -36,12 +38,15 @@ final class Poppy
      */
     public const FORWARDED_HEADERS = ['poppy-session', 'poppy-version', 'poppy-extensions', 'authorization', 'dpop'];
 
+    private readonly ?Secret $clientSecret;
+
     public function __construct(
         private readonly HttpClient $http,
         private readonly ?string $clientId = null,
         #[\SensitiveParameter]
-        private readonly ?string $clientSecret = null,
+        ?string $clientSecret = null,
     ) {
+        $this->clientSecret = Secret::of(Input::given($clientSecret, 'clientSecret'));
     }
 
     /**
@@ -306,7 +311,7 @@ final class Poppy
     }
 
     /** @param array<string, mixed> $json */
-    private function post(string $route, array $json): mixed
+    private function post(string $route, #[\SensitiveParameter] array $json): mixed
     {
         // The explicit Authorization header and auth: false keep the client's bearer token and API key off this call.
         return $this->http->call($route, json: $json, headers: ['Authorization' => $this->basicCredentials()], auth: false);
@@ -314,7 +319,7 @@ final class Poppy
 
     private function basicCredentials(): string
     {
-        if ($this->clientId === null || $this->clientId === '' || $this->clientSecret === null || $this->clientSecret === '') {
+        if ($this->clientId === null || $this->clientId === '' || $this->clientSecret === null) {
             throw new LumoAuthConfigError(
                 'The Personal Agent Protocol calls need the client ID and the client secret of a confidential application whose allowed scopes include '
                 . self::VERIFY_SCOPE . '. Pass clientId and clientSecret to the client constructor, or set LUMOAUTH_CLIENT_ID and LUMOAUTH_CLIENT_SECRET.',
@@ -325,7 +330,7 @@ final class Poppy
         }
 
         // The raw values: the server does not percent-decode them.
-        return 'Basic ' . base64_encode($this->clientId . ':' . $this->clientSecret);
+        return 'Basic ' . base64_encode($this->clientId . ':' . $this->clientSecret->reveal());
     }
 
     private static function upper(string $value): string
@@ -336,5 +341,17 @@ final class Poppy
     private static function lower(string $value): string
     {
         return strtr($value, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz');
+    }
+
+    /** @return array<string, mixed> the members without the credentials */
+    public function __debugInfo(): array
+    {
+        return ['http' => $this->http, 'clientId' => $this->clientId, 'hasClientSecret' => $this->clientSecret !== null];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('A Poppy namespace holds credentials and cannot be serialized.');
     }
 }

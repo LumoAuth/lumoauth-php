@@ -4,15 +4,23 @@ declare(strict_types=1);
 
 namespace LumoAuth\Resource;
 
+use LumoAuth\HidesSecrets;
+
 /**
  * The outcome of an approval request.
  *
  * Approvals::require() returns one only for the status `approved`. Approvals::requestAndWait()
  * returns one for `approved`, `denied`, `expired` and `pending` (the wait ended first):
  * check isApproved() before you act. The approval errors carry one as `$e->approval`.
+ *
+ * @property-read string $token
  */
 final class ApprovalResult
 {
+    use HidesSecrets;
+
+    private const HIDDEN = ['token'];
+
     public const APPROVED = 'approved';
     public const DENIED = 'denied';
     public const EXPIRED = 'expired';
@@ -27,7 +35,8 @@ final class ApprovalResult
     public function __construct(
         public readonly string $status,
         /** The approval token: pass it to Approvals::redeem() and Approvals::status(). */
-        public readonly string $token,
+        #[\SensitiveParameter]
+        string $token,
         public readonly string $taskId,
         public readonly ?string $impact = null,
         public readonly ?string $reason = null,
@@ -51,11 +60,22 @@ final class ApprovalResult
          */
         public readonly ?ApprovalRedemption $redemption = null,
     ) {
+        $this->hide(['token' => $token]);
     }
 
     /** True only for the exact status `approved`. */
     public function isApproved(): bool
     {
         return $this->status === self::APPROVED;
+    }
+
+    /**
+     * The approval token is a credential: var_dump() and debuggers show the other members only.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return array_diff_key(get_object_vars($this), ['hidden' => true]);
     }
 }

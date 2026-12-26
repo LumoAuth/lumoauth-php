@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace LumoAuth\OAuth;
 
+use LumoAuth\HidesSecrets;
+
 /**
  * The answer of Auth::requestTransactionToken(): a transaction token
  * (draft-ietf-oauth-transaction-tokens).
@@ -12,15 +14,22 @@ namespace LumoAuth\OAuth;
  * and the purpose of one request to the services behind the entry service. It is not
  * an access token: send it in the `Txn-Token` header, never in `Authorization`. It
  * lasts 300 seconds, so do not store it and do not log it.
+ *
+ * @property-read string $token
  */
 final class TransactionToken
 {
+    use HidesSecrets;
+
+    private const HIDDEN = ['token'];
+
     public function __construct(
         #[\SensitiveParameter]
-        public readonly string $token,
+        string $token,
         public readonly ?int $expiresIn = null,
         public readonly string $issuedTokenType = 'urn:ietf:params:oauth:token-type:txn_token',
     ) {
+        $this->hide(['token' => $token]);
     }
 
     /**

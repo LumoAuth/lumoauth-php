@@ -51,13 +51,13 @@ final class Delegation
      *
      * @return array<string, mixed>
      */
-    public function exchangeCode(string $code, string $redirectUri, string $clientId, ?string $clientSecret = null, ?string $codeVerifier = null): array
+    public function exchangeCode(#[\SensitiveParameter] string $code, string $redirectUri, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, #[\SensitiveParameter] ?string $codeVerifier = null): array
     {
         return $this->auth->exchangeCode($code, $redirectUri, $clientId, $clientSecret, $codeVerifier);
     }
 
     /** @return array<string, mixed> */
-    public function refreshUserToken(string $refreshToken, string $clientId, ?string $clientSecret = null): array
+    public function refreshUserToken(#[\SensitiveParameter] string $refreshToken, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null): array
     {
         return $this->auth->refreshToken($refreshToken, $clientId, $clientSecret);
     }
@@ -68,7 +68,7 @@ final class Delegation
      *
      * @param list<string>|null $scopes @return array<string, mixed>
      */
-    public function exchange(string $subjectToken, string $actorToken, ?array $scopes = null, ?string $resource = null): array
+    public function exchange(#[\SensitiveParameter] string $subjectToken, #[\SensitiveParameter] string $actorToken, ?array $scopes = null, ?string $resource = null): array
     {
         return $this->auth->tokenExchange($subjectToken, actorToken: $actorToken, scopes: $scopes, resource: $resource);
     }
@@ -79,13 +79,13 @@ final class Delegation
      * the whole grant, including every delegated token that an agent got from it. The
      * agent's own credentials cannot revoke the application's token.
      */
-    public function revoke(string $token, string $tokenTypeHint = 'refresh_token', ?string $clientId = null, ?string $clientSecret = null): mixed
+    public function revoke(#[\SensitiveParameter] string $token, string $tokenTypeHint = 'refresh_token', ?string $clientId = null, #[\SensitiveParameter] ?string $clientSecret = null): mixed
     {
         return $this->auth->revoke($token, $tokenTypeHint, $clientId, $clientSecret);
     }
 
     /** Actor subjects from the `act` chain, outermost first (no signature verification). @return list<string> */
-    public static function parseActorChain(string $token): array
+    public static function parseActorChain(#[\SensitiveParameter] string $token): array
     {
         $payload = self::decodeJwtPayload($token);
         $actors = [];
@@ -100,7 +100,7 @@ final class Delegation
         return $actors;
     }
 
-    public static function subject(string $token): ?string
+    public static function subject(#[\SensitiveParameter] string $token): ?string
     {
         $sub = self::decodeJwtPayload($token)['sub'] ?? null;
 
@@ -108,7 +108,7 @@ final class Delegation
     }
 
     /** @return array<string, mixed>|null */
-    private static function decodeJwtPayload(string $token): ?array
+    private static function decodeJwtPayload(#[\SensitiveParameter] string $token): ?array
     {
         $parts = explode('.', $token);
         if (count($parts) < 2) {

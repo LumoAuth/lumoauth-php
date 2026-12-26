@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace LumoAuth\OAuth;
 
+use LumoAuth\HidesSecrets;
+
 /**
  * The answer of Auth::requestIdentityAssertion(): an identity assertion (ID-JAG,
  * draft-ietf-oauth-identity-assertion-authz-grant).
@@ -14,16 +16,23 @@ namespace LumoAuth\OAuth;
  * It lasts five minutes and works once, so do not store it and do not log it.
  * `$scope` is what LumoAuth asserted, and `$audience` is the server that it was
  * requested for.
+ *
+ * @property-read string $assertion
  */
 final class IdentityAssertion
 {
+    use HidesSecrets;
+
+    private const HIDDEN = ['assertion'];
+
     public function __construct(
         #[\SensitiveParameter]
-        public readonly string $assertion,
+        string $assertion,
         public readonly ?int $expiresIn = null,
         public readonly ?string $scope = null,
         public readonly string $audience = '',
     ) {
+        $this->hide(['assertion' => $assertion]);
     }
 
     /**

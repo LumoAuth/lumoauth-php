@@ -4,18 +4,20 @@ declare(strict_types=1);
 
 namespace LumoAuth\Verify;
 
-use LumoAuth\Error\LumoAuthApiError;
 use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthError;
-use LumoAuth\Error\LumoAuthNetworkError;
 use LumoAuth\Error\LumoAuthTokenError;
 
 /**
  * The signing keys of one issuer: found through its discovery document
- * (`{metadata base}/.well-known/openid-configuration` → `jwks_uri`), kept for an hour,
- * and fetched again once for an unknown `kid` (at most every 30 seconds). On the
- * platform host the metadata base is the issuer; on a custom domain it is
+ * (`{metadata base}/.well-known/openid-configuration` → `jwks_uri`), kept for ten
+ * minutes, and fetched again once for an unknown `kid` (at most every 30 seconds). On
+ * the platform host the metadata base is the issuer; on a custom domain it is
  * `https://<domain>/api/v1`.
+ *
+ * When the keys cannot be fetched again, the old ones stay usable until one hour after
+ * the last fetch that worked. After that every lookup throws TOKEN_KEYS_UNAVAILABLE.
+ * After a failed fetch the next one waits for 30 seconds.
  *
  * The keys live as long as the object, and in a KeySetStore when one is given: under
  * PHP-FPM, where every request builds its verifier anew, pass a store (Psr16KeySetStore,
@@ -23,12 +25,21 @@ use LumoAuth\Error\LumoAuthTokenError;
  */
 final class JwksCache
 {
-    public const DEFAULT_TTL = 3600;
+    /** Seconds that a key set is used without a new fetch, at most. */
+    public const DEFAULT_TTL = 600;
+    /** Seconds after the last fetch that worked until the keys are not used any more. */
+    public const MAX_AGE = 3600;
+    /** Seconds between two fetches for an unknown `kid`, and after a fetch that failed. */
     private const MIN_REFETCH_INTERVAL = 30;
 
     /** @var array<string, array<string, mixed>> */
     private array $keys = [];
-    private float $fetchedAt = 0.0;
+    /** When the keys were fetched, or null without keys. */
+    private ?float $fetchedAt = null;
+    /** When the last fetch failed, or null when it worked. */
+    private ?float $failedAt = null;
+    private ?\Throwable $failure = null;
+    private readonly int $ttl;
     private readonly bool $static;
     /** @var \Closure(string): mixed */
     private readonly \Closure $fetch;
@@ -39,6 +50,7 @@ final class JwksCache
     /**
      * @param callable(string): mixed $fetch GET a URL and return the decoded JSON
      * @param array<string, mixed>|null $jwks a key set to use instead of fetching (tests, pinning)
+     * @param int $ttl seconds until the keys are fetched again: 600 by default and at most
      */
     public function __construct(
         public readonly string $issuer,
@@ -46,12 +58,13 @@ final class JwksCache
         ?string $metadataBase = null,
         ?array $jwks = null,
         ?string $jwksUri = null,
-        private readonly int $ttl = self::DEFAULT_TTL,
+        int $ttl = self::DEFAULT_TTL,
         private readonly ?KeySetStore $store = null,
     ) {
         $this->fetch = \Closure::fromCallable($fetch);
         $this->metadataBase = rtrim($metadataBase ?? $issuer, '/');
         $this->jwksUri = $jwksUri;
+        $this->ttl = min($ttl, self::DEFAULT_TTL);
         $this->static = $jwks !== null;
         if ($jwks !== null) {
             $this->load($jwks);
@@ -68,19 +81,45 @@ final class JwksCache
     public function keyFor(?string $kid, ?float $now = null): array
     {
         $now ??= microtime(true);
-        if (!$this->static && ($this->keys === [] || $now - $this->fetchedAt > $this->ttl)) {
-            $this->loadStored($now) || $this->refresh($now);
+        if (!$this->static && !$this->isFresh($now)) {
+            $this->loadStored($now);
+            if (!$this->isFresh($now)) {
+                $this->refresh($now);
+            }
+            if ($this->fetchedAt === null || $now - $this->fetchedAt > self::MAX_AGE) {
+                throw $this->unavailable();
+            }
         }
         $key = $this->lookup($kid);
-        if ($key === null && !$this->static && $now - $this->fetchedAt >= self::MIN_REFETCH_INTERVAL) {
-            $this->refresh($now);
+        if ($key === null && !$this->static) {
+            $this->loadStored($now);
             $key = $this->lookup($kid);
+        }
+        if ($key === null && !$this->static) {
+            if ($now - (float) $this->fetchedAt >= self::MIN_REFETCH_INTERVAL) {
+                $this->refresh($now);
+                $key = $this->lookup($kid);
+            }
+            if ($key === null && $this->failedAt !== null) {
+                // The key may be new: without the current key set nobody can tell.
+                throw $this->unavailable();
+            }
         }
         if ($key === null) {
             throw new LumoAuthTokenError(sprintf('No signing key with kid "%s" in the key set of the issuer.', (string) $kid), 'TOKEN_UNKNOWN_KEY');
         }
 
         return $key;
+    }
+
+    private function isFresh(float $now): bool
+    {
+        return $this->fetchedAt !== null && $now - $this->fetchedAt <= $this->ttl;
+    }
+
+    private function unavailable(): LumoAuthTokenError
+    {
+        return new LumoAuthTokenError('Cannot read the signing keys of the issuer: ' . ($this->failure?->getMessage() ?? 'the last attempt failed.'), 'TOKEN_KEYS_UNAVAILABLE', previous: $this->failure);
     }
 
     /** @return array<string, mixed>|null */
@@ -109,37 +148,54 @@ final class JwksCache
         $this->keys = $loaded;
     }
 
-    private function refresh(float $now): bool
+    /**
+     * Fetch the keys. A failure leaves the old keys as they are and is remembered, in the
+     * store too: a process that starts now does not try again at once.
+     */
+    private function refresh(float $now): void
     {
-        $this->fetchedAt = $now;
-        try {
-            $this->jwksUri ??= $this->discover();
-            $document = ($this->fetch)($this->jwksUri);
-            $this->load($document);
-        } catch (LumoAuthApiError|LumoAuthNetworkError|LumoAuthConfigError $e) {
-            throw new LumoAuthTokenError('Cannot read the signing keys of the issuer: ' . $e->getMessage(), 'TOKEN_KEYS_UNAVAILABLE', previous: $e);
+        if ($this->failedAt !== null && $now - $this->failedAt < self::MIN_REFETCH_INTERVAL) {
+            return;
         }
-        $this->store?->set($this->storeKey(), ['jwks' => $document, 'jwks_uri' => $this->jwksUri, 'fetched_at' => $now], $this->ttl);
+        try {
+            $jwksUri = $this->jwksUri ?? $this->discover();
+            $document = ($this->fetch)($jwksUri);
+            $this->load($document);
+        } catch (\Exception $e) {
+            $this->failedAt = $now;
+            $this->failure = $e;
+            $this->store?->set($this->storeKey() . '.failed', ['failed_at' => $now], self::MIN_REFETCH_INTERVAL);
 
-        return true;
+            return;
+        }
+        $this->jwksUri = $jwksUri;
+        $this->fetchedAt = $now;
+        $this->failedAt = $this->failure = null;
+        $this->store?->set($this->storeKey(), ['jwks' => $document, 'jwks_uri' => $jwksUri, 'fetched_at' => $now], self::MAX_AGE);
     }
 
-    /** The key set that another process stored, while it is fresh. */
-    private function loadStored(float $now): bool
+    /** Take over the key set, or the failed attempt, of another process when it is newer. */
+    private function loadStored(float $now): void
     {
+        $failed = $this->store?->get($this->storeKey() . '.failed')['failed_at'] ?? null;
+        if (is_numeric($failed) && $failed <= $now) {
+            $this->failedAt = max((float) $failed, $this->failedAt ?? 0.0);
+        }
         $stored = $this->store?->get($this->storeKey());
-        if (!is_array($stored) || !is_numeric($stored['fetched_at'] ?? null) || $now - (float) $stored['fetched_at'] > $this->ttl) {
-            return false;
+        $fetchedAt = is_numeric($stored['fetched_at'] ?? null) ? (float) $stored['fetched_at'] : null;
+        if ($fetchedAt === null || $fetchedAt > $now || $now - $fetchedAt > self::MAX_AGE || $fetchedAt <= ($this->fetchedAt ?? 0.0)) {
+            return;
         }
         try {
             $this->load($stored['jwks'] ?? null);
         } catch (LumoAuthConfigError) {
-            return false;
+            return;
         }
-        $this->fetchedAt = (float) $stored['fetched_at'];
+        $this->fetchedAt = $fetchedAt;
         $this->jwksUri ??= is_string($stored['jwks_uri'] ?? null) ? $stored['jwks_uri'] : null;
-
-        return true;
+        if ($this->failedAt !== null && $this->failedAt < $fetchedAt) {
+            $this->failedAt = null;
+        }
     }
 
     private function storeKey(): string

@@ -9,6 +9,7 @@ use LumoAuth\Error\LumoAuthAuthenticationError;
 use LumoAuth\Error\LumoAuthError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
+use LumoAuth\Input;
 use LumoAuth\Routes;
 use Psr\Http\Message\ResponseInterface;
 
@@ -35,7 +36,7 @@ final class AAuthClient
     /**
      * @param string|null $issuer the AAuth issuer, when you want to set it yourself; by default issuer() finds it
      */
-    public function __construct(string $privateKey, private readonly HttpClient $http, private readonly ?string $orgId = null, ?string $issuer = null)
+    public function __construct(#[\SensitiveParameter] string $privateKey, private readonly HttpClient $http, private readonly ?string $orgId = null, ?string $issuer = null)
     {
         $this->signer = new Signer($privateKey);
         $this->issuer = $issuer !== null && trim($issuer) !== '' ? rtrim(trim($issuer), '/') : null;
@@ -64,7 +65,7 @@ final class AAuthClient
      * @throws LumoAuthAuthenticationError 401: the agent token or the signature was not accepted
      * @throws LumoAuthApiError any other error status
      */
-    public function requestAuthorization(string $resourceToken, string $scope, ?string $agentToken = null, ?string $redirectUri = null): array
+    public function requestAuthorization(#[\SensitiveParameter] string $resourceToken, string $scope, #[\SensitiveParameter] ?string $agentToken = null, ?string $redirectUri = null): array
     {
         if ($agentToken === null || $agentToken === '') {
             throw new LumoAuthValidationError('agentToken is required — the /agent/token endpoint authenticates the agent via the Agent-Auth header, not the request body.');
@@ -111,13 +112,13 @@ final class AAuthClient
     }
 
     /** Redeem a consent code (single use; `$redirectUri` must match exactly). @return array<string, mixed> */
-    public function exchangeCode(string $code, string $redirectUri, string $agentToken): array
+    public function exchangeCode(#[\SensitiveParameter] string $code, string $redirectUri, #[\SensitiveParameter] string $agentToken): array
     {
         return $this->ok($this->post(['request_type' => 'code', 'code' => $code, 'redirect_uri' => $redirectUri], $agentToken), 'AAuth code exchange failed');
     }
 
     /** Refresh; the server requires a fresh resource token every time. @return array<string, mixed> */
-    public function refresh(string $refreshToken, string $resourceToken, string $agentToken, ?string $scope = null): array
+    public function refresh(#[\SensitiveParameter] string $refreshToken, #[\SensitiveParameter] string $resourceToken, #[\SensitiveParameter] string $agentToken, ?string $scope = null): array
     {
         $body = ['request_type' => 'refresh', 'refresh_token' => $refreshToken, 'resource_token' => $resourceToken];
         if ($scope) {
@@ -134,7 +135,7 @@ final class AAuthClient
      *
      * @param array<string, mixed>|null $data JSON body
      */
-    public function signedRequest(string $method, string $url, string $authToken, ?array $data = null): ResponseInterface
+    public function signedRequest(string $method, string $url, #[\SensitiveParameter] string $authToken, ?array $data = null): ResponseInterface
     {
         $body = $data === null ? '' : json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
         $authorization = 'Bearer ' . $authToken;
@@ -169,7 +170,7 @@ final class AAuthClient
         }
         $orgId = $this->orgId ?? $this->http->orgId();
         if ($this->http->customDomain() === null && $orgId !== null && $orgId !== '') {
-            return $this->issuer = $this->http->baseUrl() . '/orgs/' . rawurlencode($orgId) . '/api/v1';
+            return $this->issuer = $this->http->baseUrl() . '/orgs/' . rawurlencode(Input::pathSegment($orgId, 'orgId')) . '/api/v1';
         }
         $issuer = $this->discoverIssuer()['issuer'] ?? null;
         if (!is_string($issuer) || trim($issuer) === '') {
@@ -193,13 +194,13 @@ final class AAuthClient
         $ofOrganization = $this->orgId !== null || $this->http->customDomain() !== null;
         $url = $ofOrganization ? $this->http->url(Routes::AAUTH_ISSUER_METADATA, $this->orgParams()) : $this->http->url(Routes::WELLKNOWN_AAUTH_ISSUER);
 
-        return (array) $this->http->request('GET', $url, auth: false);
+        return (array) $this->http->request('GET', $url, auth: false, maxBody: HttpClient::MAX_METADATA_BYTES);
     }
 
     /** `/.well-known/aauth-resource` of a resource server. @return array<string, mixed> */
     public function discoverResource(string $resourceUrl): array
     {
-        return (array) $this->http->request('GET', rtrim($resourceUrl, '/') . '/.well-known/aauth-resource', auth: false);
+        return (array) $this->http->request('GET', rtrim($resourceUrl, '/') . '/.well-known/aauth-resource', auth: false, maxBody: HttpClient::MAX_METADATA_BYTES);
     }
 
     /** The token endpoint. Requests to it are signed over exactly this URL. */
@@ -215,14 +216,14 @@ final class AAuthClient
     }
 
     /** @param array<string, mixed> $body */
-    private function post(array $body, string $agentToken): ResponseInterface
+    private function post(#[\SensitiveParameter] array $body, #[\SensitiveParameter] string $agentToken): ResponseInterface
     {
         $url = $this->tokenUrl();
         // Encode once and sign exactly the bytes that are sent.
         $bytes = json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
         $headers = $this->signer->sign('POST', $url, $bytes, agentToken: $agentToken);
         /** @var ResponseInterface $response */
-        $response = $this->http->request('POST', $url, headers: $headers, auth: false, raw: true, rawBody: $bytes);
+        $response = $this->http->request('POST', $url, headers: $headers, auth: false, raw: true, rawBody: $bytes, maxBody: HttpClient::MAX_BODY_BYTES);
 
         return $response;
     }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LumoAuth\Tests;
 
 use LumoAuth\Error\LumoAuthConfigError;
+use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Routes;
 use LumoAuth\Tests\Support\ContractFiles;
 
@@ -37,6 +38,19 @@ final class RoutesTest extends TestCase
         self::assertSame('/orgs/acme%20corp/api/v1/jit/task/t%2F1/complete', Routes::buildPath(Routes::ROUTES[Routes::JIT_COMPLETE_TASK][1], ['orgId' => 'acme corp', 'taskId' => 't/1']));
         $this->expectException(LumoAuthConfigError::class);
         Routes::path(Routes::JIT_COMPLETE_TASK, ['orgId' => 'acme']);
+    }
+
+    public function testBuildPathRejectsDotSegments(): void
+    {
+        self::assertSame('/orgs/a..b', Routes::buildPath('/orgs/{orgId}', ['orgId' => 'a..b']));
+        foreach (['.', '..'] as $value) {
+            try {
+                Routes::buildPath('/orgs/{orgId}/x', ['orgId' => $value]);
+                self::fail("{$value} was accepted");
+            } catch (LumoAuthValidationError $e) {
+                self::assertStringContainsString('orgId', $e->getMessage());
+            }
+        }
     }
 
     public function testUnknownRouteThrows(): void

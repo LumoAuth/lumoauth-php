@@ -75,7 +75,7 @@ final class TransactionTokenVerifier
         $this->clockSkew = max(0, min(self::MAX_CLOCK_SKEW, $clockSkew));
         $this->clock = $clock === null ? static fn (): float => microtime(true) : \Closure::fromCallable($clock);
         $this->jwks = new JwksCache($this->issuer, $fetch ?? static function (string $url): mixed {
-            return (new HttpClient(''))->request('GET', $url, auth: false);
+            return (new HttpClient(''))->request('GET', $url, auth: false, maxBody: HttpClient::MAX_METADATA_BYTES);
         }, $metadataBase ?? $base, $jwks, store: $keyStore);
     }
 
@@ -86,7 +86,7 @@ final class TransactionTokenVerifier
 
         return new self(
             $lumo->issuer(),
-            static fn (string $url): mixed => $http->request('GET', $url, auth: false),
+            static fn (string $url): mixed => $http->request('GET', $url, auth: false, maxBody: HttpClient::MAX_METADATA_BYTES),
             clockSkew: $clockSkew,
             metadataBase: $http->baseUrl() . $http->orgPath(''),
             keyStore: $keyStore,

@@ -72,12 +72,12 @@ final class LumoAuthAgent
     /** The stored enrollment that this agent loaded, or null for an agent with another credential. */
     public readonly ?StoredEnrollment $enrollment;
 
-    private readonly ?string $clientSecret;
-    private readonly ?string $apiKey;
+    private readonly ?Secret $clientSecret;
+    private readonly ?Secret $apiKey;
     /** Why this agent cannot sign in, or null. The first call that needs a credential throws it. */
     private readonly ?string $missingCredential;
     private readonly UsageTracker $usage;
-    private ?string $accessToken = null;
+    private ?Secret $accessToken = null;
     private string $tokenType = 'Bearer';
     private float $expiresAt = 0.0;
     /** @var list<string> */
@@ -105,6 +105,7 @@ final class LumoAuthAgent
      *
      * @throws LumoAuthConfigError for two credentials, for a secret or a private key without a client ID, for an API key
      *                             of another kind or with DPoP, and for a stored enrollment that cannot be used
+     * @throws LumoAuthValidationError for a client secret, a private key or an API key that is an empty text
      */
     public function __construct(
         ?string $clientId = null,
@@ -133,7 +134,10 @@ final class LumoAuthAgent
     ) {
         // One credential. An argument wins over the environment, and a private key or
         // a secret wins over an API key of the environment.
-        $privateKey = $privateKey !== null && $privateKey !== '' ? $privateKey : ($enrollment !== null ? null : Env::get('LUMOAUTH_AGENT_PRIVATE_KEY'));
+        $clientSecret = Input::given($clientSecret, 'clientSecret');
+        $apiKeyOption = Input::given($apiKey, 'apiKey') !== null;
+        $privateKey = (is_string($privateKey) ? Input::given($privateKey, 'privateKey') : $privateKey)
+            ?? ($enrollment !== null ? null : Env::get('LUMOAUTH_AGENT_PRIVATE_KEY'));
         $keyId = $keyId !== null && $keyId !== '' ? $keyId : Env::get('LUMOAUTH_AGENT_KEY_ID');
         $signer = $privateKey instanceof ClientAssertionSigner ? $privateKey : null;
         if (is_string($privateKey)) {
@@ -144,12 +148,10 @@ final class LumoAuthAgent
                 throw new LumoAuthConfigError('The agent private key is not a PEM private key (privateKey or LUMOAUTH_AGENT_PRIVATE_KEY).');
             }
         }
-        $apiKeyOption = $apiKey !== null && $apiKey !== '';
         // A private_key_jwt agent has no secret: a secret left in the environment must
         // not become a second method.
-        $secret = $clientSecret !== null && $clientSecret !== ''
-            ? $clientSecret
-            : ($enrollment !== null || $signer !== null || $apiKeyOption ? null : Env::get('LUMOAUTH_AGENT_CLIENT_SECRET'));
+        $secret = $clientSecret
+            ?? ($enrollment !== null || $signer !== null || $apiKeyOption ? null : Env::get('LUMOAUTH_AGENT_CLIENT_SECRET'));
         $key = $apiKeyOption ? $apiKey : ($enrollment !== null || $signer !== null || $secret !== null ? null : Env::get('LUMOAUTH_AGENT_API_KEY'));
         if (count(array_filter([$secret !== null, $signer !== null, $key !== null, $enrollment !== null])) > 1) {
             throw new LumoAuthConfigError('Pass one of clientSecret, privateKey and apiKey: an agent authenticates with one method.');
@@ -212,8 +214,8 @@ final class LumoAuthAgent
 
         $this->clientId = $id;
         $this->assertionSigner = $signer;
-        $this->clientSecret = $secret;
-        $this->apiKey = $key;
+        $this->clientSecret = Secret::of(Input::credential($secret, 'The client secret of the agent'));
+        $this->apiKey = Secret::of($key);
         $this->enrollment = $enrollment;
         $this->missingCredential = $missing;
         $this->dpop = match (true) {
@@ -412,7 +414,7 @@ final class LumoAuthAgent
         if (!is_string($tokens['access_token'] ?? null) || $tokens['access_token'] === '') {
             throw new LumoAuthConfigError('LumoAuth answered the client credentials grant without an access token.');
         }
-        $this->accessToken = $tokens['access_token'];
+        $this->accessToken = Secret::of($tokens['access_token']);
         $this->tokenType = is_string($tokens['token_type'] ?? null) ? $tokens['token_type'] : 'Bearer';
         $this->tokenScopes = is_string($tokens['scope'] ?? null) ? array_values(array_filter(explode(' ', $tokens['scope']))) : [];
         $expiresIn = is_numeric($tokens['expires_in'] ?? null) ? (float) $tokens['expires_in'] : 3600.0;
@@ -710,7 +712,7 @@ final class LumoAuthAgent
         ?int $requestedExpiry = null,
         ?int $requestedTtl = null,
     ): BackchannelAuthorization {
-        $hints = array_filter(['login_hint' => $loginHint, 'id_token_hint' => $idTokenHint], static fn (?string $v): bool => $v !== null && $v !== '');
+        $hints = array_filter(['login_hint' => Input::given($loginHint, 'loginHint'), 'id_token_hint' => Input::given($idTokenHint, 'idTokenHint')], static fn (?string $v): bool => $v !== null);
         if (count($hints) !== 1) {
             throw new LumoAuthValidationError('Name the user with exactly one of loginHint and idTokenHint.');
         }
@@ -773,7 +775,7 @@ final class LumoAuthAgent
         try {
             $answer = $this->apiKey !== null
                 // The key is the client ID of an API-key agent at the token endpoint.
-                ? $this->lumo->auth->agentRequest(Routes::OAUTH_TOKEN, $form + ['client_id' => $this->apiKey])
+                ? $this->lumo->auth->agentRequest(Routes::OAUTH_TOKEN, $form + ['client_id' => $this->apiKey->reveal()])
                 : $this->lumo->auth->agentRequest(Routes::OAUTH_TOKEN, $form, $this->clientAuth(), $this->dpop);
         } catch (LumoAuthApiError $e) {
             $description = is_array($e->body) && is_string($e->body['error_description'] ?? null) ? $e->body['error_description'] : null;
@@ -900,7 +902,7 @@ final class LumoAuthAgent
             throw new LumoAuthConfigError('DPoP is not on for this agent: create it with dpop: true or a key.');
         }
 
-        return $this->dpop->headers($method, $url, $accessToken ?? $this->accessTokenFor('DPoP headers (dpopHeaders)'));
+        return $this->dpop->headers($method, $url, Input::given($accessToken, 'accessToken') ?? $this->accessTokenFor('DPoP headers (dpopHeaders)'));
     }
 
     /**
@@ -939,7 +941,7 @@ final class LumoAuthAgent
     {
         $this->requireCredential();
         if ($this->apiKey !== null) {
-            return $this->apiKey;
+            return $this->apiKey->reveal();
         }
 
         return $this->currentAccessToken();
@@ -966,7 +968,7 @@ final class LumoAuthAgent
             $this->authenticate();
         }
 
-        return (string) $this->accessToken;
+        return (string) $this->accessToken?->reveal();
     }
 
     private function requireCredential(): void
@@ -987,7 +989,7 @@ final class LumoAuthAgent
         return $this->assertionSigner !== null
             // An enrolled agent signs for the issuer that LumoAuth named at enrollment.
             ? ClientAuth::privateKeyJwt($this->clientId, $this->assertionSigner, $this->enrollment?->issuer)
-            : ClientAuth::secretPost($this->clientId, (string) $this->clientSecret);
+            : ClientAuth::secretPost($this->clientId, (string) $this->clientSecret?->reveal());
     }
 
     /** The DPoP signer when the agent's own token is DPoP-bound, else null. */

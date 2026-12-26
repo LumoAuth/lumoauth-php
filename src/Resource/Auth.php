@@ -12,6 +12,7 @@ use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthTokenError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
+use LumoAuth\Input;
 use LumoAuth\Jose\Base64Url;
 use LumoAuth\Jose\Jwk;
 use LumoAuth\Jose\Jws;
@@ -26,6 +27,7 @@ use LumoAuth\OAuth\PushedAuthorizationRequest;
 use LumoAuth\OAuth\TransactionToken;
 use LumoAuth\OAuth\WorkloadGrant;
 use LumoAuth\Routes;
+use LumoAuth\Secret;
 use LumoAuth\Verify\JwksCache;
 
 /**
@@ -108,6 +110,7 @@ final class Auth
     /** @var \Closure(): float */
     private readonly \Closure $clock;
     private ?JwksCache $jwks = null;
+    private readonly ?Secret $clientSecret;
 
     /**
      * @param string|null $clientId     the application that the client-authenticated calls use by default
@@ -119,10 +122,11 @@ final class Auth
         private readonly HttpClient $http,
         private readonly ?string $clientId = null,
         #[\SensitiveParameter]
-        private readonly ?string $clientSecret = null,
+        ?string $clientSecret = null,
         ?callable $sleep = null,
         ?callable $clock = null,
     ) {
+        $this->clientSecret = Secret::of(Input::given($clientSecret, 'clientSecret'));
         $this->sleep = $sleep === null
             ? static function (float $seconds): void { usleep((int) ($seconds * 1_000_000)); }
             : \Closure::fromCallable($sleep);
@@ -181,13 +185,13 @@ final class Auth
      *
      * @return array<string, mixed>
      */
-    public function exchangeCode(string $code, string $redirectUri, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?string $codeVerifier = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null, ?array $authorizationDetails = null): array
+    public function exchangeCode(#[\SensitiveParameter] string $code, string $redirectUri, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, #[\SensitiveParameter] ?string $codeVerifier = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null, ?array $authorizationDetails = null): array
     {
         $data = ['grant_type' => 'authorization_code', 'code' => $code, 'redirect_uri' => $redirectUri];
         $after = $codeVerifier ? ['code_verifier' => $codeVerifier] : [];
         self::putTokenAuthorizationDetails($after, $authorizationDetails);
         if ($clientAuth !== null) {
-            if ($clientSecret) {
+            if (Input::given($clientSecret, 'clientSecret') !== null) {
                 throw new LumoAuthValidationError('Pass clientSecret or clientAuth, not both.');
             }
             if ($clientAuth->clientId !== $clientId) {
@@ -197,7 +201,7 @@ final class Auth
             return (array) $this->authenticatedCall(Routes::OAUTH_TOKEN, $data, $clientAuth, $dpop, $after);
         }
         $data['client_id'] = $clientId;
-        if ($clientSecret) {
+        if (Input::given($clientSecret, 'clientSecret') !== null) {
             $data['client_secret'] = $clientSecret;
         }
 
@@ -213,13 +217,13 @@ final class Auth
      *
      * @param list<string>|null $scopes @return array<string, mixed>
      */
-    public function refreshToken(string $refreshToken, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?array $scopes = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null, ?array $authorizationDetails = null): array
+    public function refreshToken(#[\SensitiveParameter] string $refreshToken, string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?array $scopes = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null, ?array $authorizationDetails = null): array
     {
         $data = ['grant_type' => 'refresh_token', 'refresh_token' => $refreshToken];
         $after = $scopes ? ['scope' => implode(' ', $scopes)] : [];
         self::putTokenAuthorizationDetails($after, $authorizationDetails);
         if ($clientAuth !== null) {
-            if ($clientSecret) {
+            if (Input::given($clientSecret, 'clientSecret') !== null) {
                 throw new LumoAuthValidationError('Pass clientSecret or clientAuth, not both.');
             }
             if ($clientAuth->clientId !== $clientId) {
@@ -229,7 +233,7 @@ final class Auth
             return (array) $this->authenticatedCall(Routes::OAUTH_TOKEN, $data, $clientAuth, $dpop, $after);
         }
         $data['client_id'] = $clientId;
-        if ($clientSecret) {
+        if (Input::given($clientSecret, 'clientSecret') !== null) {
             $data['client_secret'] = $clientSecret;
         }
 
@@ -253,7 +257,7 @@ final class Auth
      */
     public function clientCredentials(string $clientId, #[\SensitiveParameter] ?string $clientSecret = null, ?array $scopes = null, ?string $resource = null, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null): array
     {
-        if (($clientSecret === null || $clientSecret === '') === ($clientAuth === null)) {
+        if ((Input::given($clientSecret, 'clientSecret') === null) === ($clientAuth === null)) {
             throw new LumoAuthValidationError('Pass clientSecret or clientAuth: the client credentials grant needs one way to authenticate.');
         }
         if ($clientAuth !== null && $clientAuth->clientId !== $clientId) {
@@ -289,7 +293,9 @@ final class Auth
      * @throws LumoAuthValidationError before any request for a refused combination
      */
     public function tokenExchange(
+        #[\SensitiveParameter]
         string $subjectToken,
+        #[\SensitiveParameter]
         ?string $actorToken = null,
         ?string $audience = null,
         ?array $scopes = null,
@@ -299,14 +305,18 @@ final class Auth
         ?string $clientId = null,
         #[\SensitiveParameter]
         ?string $clientSecret = null,
+        #[\SensitiveParameter]
         ?string $clientAssertion = null,
         string $clientAuthMethod = 'client_secret_basic',
         ?ClientAuth $clientAuth = null,
         ?DpopProofSigner $dpop = null,
     ): array {
+        Input::given($subjectToken, 'subjectToken');
+        // Without an actor token the exchange is not on behalf of the user any more.
+        Input::given($actorToken, 'actorToken');
         self::refuseAgentKey($subjectToken, $actorToken);
         $data = ['grant_type' => self::TOKEN_EXCHANGE_GRANT, 'subject_token' => $subjectToken, 'subject_token_type' => $subjectTokenType];
-        if ($actorToken) {
+        if ($actorToken !== null) {
             $data['actor_token'] = $actorToken;
             $data['actor_token_type'] = $actorTokenType;
         }
@@ -338,10 +348,10 @@ final class Auth
      * @param array<string, string> $data
      * @return array<string, string>
      */
-    private static function clientAuthentication(array &$data, ?string $clientId, ?string $clientSecret, ?string $clientAssertion, string $method): array
+    private static function clientAuthentication(array &$data, ?string $clientId, #[\SensitiveParameter] ?string $clientSecret, #[\SensitiveParameter] ?string $clientAssertion, string $method): array
     {
-        $hasSecret = $clientSecret !== null && $clientSecret !== '';
-        $hasAssertion = $clientAssertion !== null && $clientAssertion !== '';
+        $hasSecret = Input::given($clientSecret, 'clientSecret') !== null;
+        $hasAssertion = Input::given($clientAssertion, 'clientAssertion') !== null;
         if ($hasSecret && $hasAssertion) {
             throw new LumoAuthValidationError('Pass clientSecret or clientAssertion, not both: the server accepts one method per request.');
         }
@@ -413,7 +423,7 @@ final class Auth
         string $subjectTokenType = self::ACCESS_TOKEN_TYPE,
         ?DpopProofSigner $dpop = null,
     ): WorkloadGrant {
-        if ($subjectToken === '') {
+        if (trim($subjectToken) === '') {
             throw new LumoAuthValidationError("subjectToken is required: the agent's own access token.");
         }
         if ($audience === '') {
@@ -556,7 +566,7 @@ final class Auth
         ?ClientAuth $clientAuth = null,
         ?DpopProofSigner $dpop = null,
     ): TransactionToken {
-        if ($subjectToken === '') {
+        if (trim($subjectToken) === '') {
             throw new LumoAuthValidationError('subjectToken is required: the token of the incoming request.');
         }
         if (!in_array($subjectTokenType, [self::ACCESS_TOKEN_TYPE, self::ID_TOKEN_TYPE, self::JWT_TOKEN_TYPE], true)) {
@@ -618,7 +628,7 @@ final class Auth
         ?string $resource = null,
         ?ClientAuth $clientAuth = null,
     ): IdentityAssertion {
-        if ($idToken === '') {
+        if (trim($idToken) === '') {
             throw new LumoAuthValidationError('idToken is required: the ID token of the user.');
         }
         if ($audience === '') {
@@ -705,7 +715,7 @@ final class Auth
      * @param array<string, string> $headers
      * @return array<string, mixed>
      */
-    public function agentRequest(string $route, array $form, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null, array $headers = [], bool $auth = false): array
+    public function agentRequest(string $route, #[\SensitiveParameter] array $form, ?ClientAuth $clientAuth = null, ?DpopProofSigner $dpop = null, #[\SensitiveParameter] array $headers = [], bool $auth = false): array
     {
         if ($clientAuth !== null) {
             return (array) $this->authenticatedCall($route, $form, $clientAuth, $dpop);
@@ -725,8 +735,8 @@ final class Auth
         if ($clientAuth !== null && $clientAuth->method !== ClientAuth::NONE) {
             return $clientAuth;
         }
-        if ($clientAuth === null && $this->clientId !== null && $this->clientId !== '' && $this->clientSecret !== null && $this->clientSecret !== '') {
-            return ClientAuth::secretBasic($this->clientId, $this->clientSecret);
+        if ($clientAuth === null && $this->clientId !== null && $this->clientId !== '' && $this->clientSecret !== null) {
+            return ClientAuth::secretBasic($this->clientId, $this->clientSecret->reveal());
         }
 
         throw new LumoAuthConfigError(sprintf('%s needs a client credential. Create LumoAuth with clientId and clientSecret (LUMOAUTH_CLIENT_ID, LUMOAUTH_CLIENT_SECRET), or pass clientAuth.', $what));
@@ -753,7 +763,7 @@ final class Auth
         return is_int($expiresIn) || (is_float($expiresIn) && abs($expiresIn) < 1e15) ? (int) $expiresIn : null;
     }
 
-    public function revoke(string $token, ?string $tokenTypeHint = null, ?string $clientId = null, ?string $clientSecret = null): mixed
+    public function revoke(#[\SensitiveParameter] string $token, ?string $tokenTypeHint = null, ?string $clientId = null, #[\SensitiveParameter] ?string $clientSecret = null): mixed
     {
         $data = ['token' => $token];
         if ($tokenTypeHint) {
@@ -762,17 +772,23 @@ final class Auth
         if ($clientId) {
             $data['client_id'] = $clientId;
         }
-        if ($clientSecret) {
+        if (Input::given($clientSecret, 'clientSecret') !== null) {
             $data['client_secret'] = $clientSecret;
         }
 
         return $this->http->call(Routes::OAUTH_REVOKE, form: $data, auth: false);
     }
 
-    /** Uses the client's default credential unless `$accessToken` is given. @return array<string, mixed> */
-    public function userinfo(?string $accessToken = null): array
+    /**
+     * Uses the client's default credential unless `$accessToken` is given.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws LumoAuthValidationError before any request when $accessToken is an empty text
+     */
+    public function userinfo(#[\SensitiveParameter] ?string $accessToken = null): array
     {
-        $headers = $accessToken ? ['Authorization' => 'Bearer ' . $accessToken] : [];
+        $headers = Input::given($accessToken, 'accessToken') !== null ? ['Authorization' => 'Bearer ' . $accessToken] : [];
 
         return (array) $this->http->call(Routes::OAUTH_USERINFO, headers: $headers);
     }
@@ -924,14 +940,20 @@ final class Auth
     public function backchannelAuthorize(
         array|string $scopes,
         ?string $loginHint = null,
+        #[\SensitiveParameter]
         ?string $idTokenHint = null,
+        #[\SensitiveParameter]
         ?string $loginHintToken = null,
         ?string $bindingMessage = null,
         ?int $requestedExpiry = null,
         ?string $acrValues = null,
         ?ClientAuth $clientAuth = null,
     ): BackchannelAuthorization {
-        $hints = array_filter(['login_hint' => $loginHint, 'id_token_hint' => $idTokenHint, 'login_hint_token' => $loginHintToken], static fn (?string $v): bool => $v !== null && $v !== '');
+        $hints = array_filter([
+            'login_hint' => Input::given($loginHint, 'loginHint'),
+            'id_token_hint' => Input::given($idTokenHint, 'idTokenHint'),
+            'login_hint_token' => Input::given($loginHintToken, 'loginHintToken'),
+        ], static fn (?string $v): bool => $v !== null);
         if (count($hints) !== 1) {
             throw new LumoAuthValidationError('Name the person with exactly one of loginHint, idTokenHint or loginHintToken.');
         }
@@ -1002,7 +1024,7 @@ final class Auth
      */
     public function introspect(#[\SensitiveParameter] string $token, ?string $tokenTypeHint = null, ?ClientAuth $clientAuth = null): array
     {
-        if ($token === '') {
+        if (trim($token) === '') {
             throw new LumoAuthValidationError('The token to introspect is empty.');
         }
         $form = ['token' => $token];
@@ -1043,7 +1065,7 @@ final class Auth
             throw new LumoAuthValidationError('Client metadata is required (at least redirect_uris or grant_types).');
         }
         $headers = [];
-        if ($initialAccessToken !== null && $initialAccessToken !== '') {
+        if (Input::given($initialAccessToken, 'initialAccessToken') !== null) {
             $headers['Authorization'] = 'Bearer ' . $initialAccessToken;
         } elseif (($apiKey = $this->http->apiKey()) !== null) {
             $headers['X-API-Key'] = $apiKey;
@@ -1143,7 +1165,7 @@ final class Auth
      *
      * @throws LumoAuthTokenError RESPONSE_INVALID (or a key lookup code) when the response is not acceptable
      */
-    public function verifyAuthorizationResponse(string $responseJwt, ?string $clientId = null, ?string $expectedState = null, ?float $now = null): array
+    public function verifyAuthorizationResponse(#[\SensitiveParameter] string $responseJwt, ?string $clientId = null, ?string $expectedState = null, ?float $now = null): array
     {
         $clientId ??= $this->clientId;
         if ($clientId === null || $clientId === '') {
@@ -1204,7 +1226,7 @@ final class Auth
      * @param string|null $clientId defaults to the `sub` of the attestation
      * @return array{OAuth-Client-Attestation: string, OAuth-Client-Attestation-PoP: string}
      */
-    public function clientAttestationHeaders(string $attestation, SigningKey $instanceKey, ?string $challenge = null, ?string $clientId = null): array
+    public function clientAttestationHeaders(#[\SensitiveParameter] string $attestation, SigningKey $instanceKey, ?string $challenge = null, ?string $clientId = null): array
     {
         return ClientAttestation::headers($attestation, $instanceKey, $clientId, $this->http->issuer(), $challenge, now: (int) ($this->clock)());
     }
@@ -1214,7 +1236,7 @@ final class Auth
      * @param array<string, string> $headers
      * @return array<string, mixed>
      */
-    private function tokenRequest(array $data, array $headers = [], ?DpopProofSigner $dpop = null): array
+    private function tokenRequest(#[\SensitiveParameter] array $data, #[\SensitiveParameter] array $headers = [], ?DpopProofSigner $dpop = null): array
     {
         // Token endpoints authenticate via the form body or HTTP Basic — never inject the client's default credential.
         return (array) $this->http->call(Routes::OAUTH_TOKEN, form: $data, headers: $headers, auth: false, dpop: $dpop);
@@ -1246,7 +1268,7 @@ final class Auth
      * @param (callable(): bool)|null $cancelled
      * @return array<string, mixed>
      */
-    private function pollTokenEndpoint(array $form, ClientAuth $auth, int $interval, ?float $timeout, ?callable $cancelled, ?DpopProofSigner $dpop, string $what): array
+    private function pollTokenEndpoint(#[\SensitiveParameter] array $form, ClientAuth $auth, int $interval, ?float $timeout, ?callable $cancelled, ?DpopProofSigner $dpop, string $what): array
     {
         $interval = max(1, $interval);
         $deadline = $timeout === null ? null : ($this->clock)() + $timeout;
@@ -1298,8 +1320,8 @@ final class Auth
         if ($id === null || $id === '') {
             throw new LumoAuthValidationError(sprintf('%s needs client authentication: pass clientAuth, or create LumoAuth with clientId (and clientSecret for a confidential application).', $what));
         }
-        if ($id === $this->clientId && $this->clientSecret !== null && $this->clientSecret !== '') {
-            return ClientAuth::secretBasic($id, $this->clientSecret);
+        if ($id === $this->clientId && $this->clientSecret !== null) {
+            return ClientAuth::secretBasic($id, $this->clientSecret->reveal());
         }
 
         return ClientAuth::none($id);
@@ -1309,7 +1331,7 @@ final class Auth
     {
         return $this->jwks ??= new JwksCache(
             $this->http->issuer(),
-            fn (string $url): mixed => $this->http->request('GET', $url, auth: false),
+            fn (string $url): mixed => $this->http->request('GET', $url, auth: false, maxBody: HttpClient::MAX_METADATA_BYTES),
             $this->http->baseUrl() . $this->http->orgPath(''),
         );
     }
@@ -1361,5 +1383,17 @@ final class Auth
         $scopes = $scopes === null ? '' : trim($scopes);
 
         return $scopes === '' ? null : $scopes;
+    }
+
+    /** @return array<string, mixed> the members without the credentials */
+    public function __debugInfo(): array
+    {
+        return ['http' => $this->http, 'clientId' => $this->clientId, 'hasClientSecret' => $this->clientSecret !== null];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('An Auth namespace holds credentials and cannot be serialized.');
     }
 }

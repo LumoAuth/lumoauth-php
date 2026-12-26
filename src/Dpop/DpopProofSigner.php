@@ -63,7 +63,7 @@ final class DpopProofSigner
      * @param string|null $nonce explicit `nonce`; defaults to the nonce last seen from the URL's origin
      * @param array<string, mixed> $extraClaims
      */
-    public function createProof(string $method, string $url, ?string $accessToken = null, ?string $nonce = null, ?int $now = null, array $extraClaims = []): string
+    public function createProof(string $method, string $url, #[\SensitiveParameter] ?string $accessToken = null, ?string $nonce = null, ?int $now = null, array $extraClaims = []): string
     {
         if (trim($method) === '') {
             throw new LumoAuthValidationError('A DPoP proof needs the HTTP method.');
@@ -91,7 +91,7 @@ final class DpopProofSigner
      *
      * @return array<string, string>
      */
-    public function headers(string $method, string $url, ?string $accessToken = null, ?string $nonce = null): array
+    public function headers(string $method, string $url, #[\SensitiveParameter] ?string $accessToken = null, ?string $nonce = null): array
     {
         $headers = ['DPoP' => $this->createProof($method, $url, $accessToken, $nonce)];
         if ($accessToken !== null && $accessToken !== '') {
@@ -150,7 +150,7 @@ final class DpopProofSigner
         $parts = parse_url($url);
         $scheme = is_array($parts) ? strtolower((string) ($parts['scheme'] ?? '')) : '';
         if (!is_array($parts) || !in_array($scheme, ['http', 'https'], true) || ($parts['host'] ?? '') === '') {
-            throw new LumoAuthValidationError(sprintf('A DPoP htu needs an absolute http(s) URL, got "%s".', $url));
+            throw new LumoAuthValidationError('A DPoP htu needs an absolute http(s) URL.');
         }
         $port = isset($parts['port']) ? ':' . $parts['port'] : '';
         $path = ($parts['path'] ?? '') !== '' ? $parts['path'] : '/';
@@ -159,7 +159,7 @@ final class DpopProofSigner
     }
 
     /** The `ath` claim: base64url(SHA-256(access token)). */
-    public static function accessTokenHash(string $accessToken): string
+    public static function accessTokenHash(#[\SensitiveParameter] string $accessToken): string
     {
         return Base64Url::encode(hash('sha256', $accessToken, true));
     }

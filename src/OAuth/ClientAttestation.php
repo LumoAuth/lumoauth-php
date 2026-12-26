@@ -30,7 +30,7 @@ final class ClientAttestation
      * @param string|null $clientId defaults to the `sub` of the attestation
      * @return array{OAuth-Client-Attestation: string, OAuth-Client-Attestation-PoP: string}
      */
-    public static function headers(string $attestation, SigningKey $instanceKey, ?string $clientId, string $audience, ?string $challenge = null, int $lifetime = 60, ?int $now = null): array
+    public static function headers(#[\SensitiveParameter] string $attestation, SigningKey $instanceKey, ?string $clientId, string $audience, ?string $challenge = null, int $lifetime = 60, ?int $now = null): array
     {
         $clientId ??= self::subjectOf($attestation);
         if ($clientId === null || $clientId === '' || $audience === '') {
@@ -58,7 +58,7 @@ final class ClientAttestation
     }
 
     /** The `sub` of an attestation JWT, read without checking it (the client's own attestation). */
-    public static function subjectOf(string $attestation): ?string
+    public static function subjectOf(#[\SensitiveParameter] string $attestation): ?string
     {
         try {
             $sub = Jws::split($attestation)['payload']['sub'] ?? null;

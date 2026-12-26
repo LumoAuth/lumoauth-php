@@ -378,6 +378,16 @@ final class ApprovalRequireTest extends TestCase
             } else {
                 $this->fake->queue(201, ['approval_token' => 'tok', 'status' => 'pending']);
             }
+            if (($in['on_behalf_of'] ?? null) === '') {
+                // An empty text is a value of its own in PHP: it is refused, and null means "not given".
+                try {
+                    $lumo->approvals->create($in['task_id'], $in['reason'], $in['on_behalf_of']);
+                    self::fail("$name must be refused");
+                } catch (LumoAuthValidationError) {
+                    self::assertSame([], $this->fake->requests, $name);
+                }
+                continue;
+            }
             $created = $lumo->approvals->create(
                 $in['task_id'],
                 $in['reason'],
@@ -390,7 +400,7 @@ final class ApprovalRequireTest extends TestCase
             if (isset($case['body'])) {
                 self::assertSame($case['body'], $sent, $name);
             } else {
-                self::assertArrayNotHasKey('on_behalf_of', $sent, "$name: an empty value means that no user is named");
+                self::assertArrayNotHasKey('on_behalf_of', $sent, "$name: no user is named");
             }
             foreach (is_array($case['result'] ?? null) ? $case['result'] : [] as $member => $value) {
                 self::assertSame($value, $created[$member === 'token' ? 'approval_token' : $member], "$name: $member");

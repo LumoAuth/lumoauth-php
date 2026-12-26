@@ -12,10 +12,12 @@ use Illuminate\Support\Facades\Facade;
 use LumoAuth\Dpop\DpopProofSigner;
 use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthError;
+use LumoAuth\Error\LumoAuthTokenError;
 use LumoAuth\Jose\Base64Url;
 use LumoAuth\Jose\Jws;
 use LumoAuth\Jose\SigningKey;
 use LumoAuth\Laravel\Auth\LumoAuthUser as LaravelUser;
+use LumoAuth\Laravel\Http\VerifiedRequest;
 use LumoAuth\Laravel\LumoAuthServiceProvider;
 use LumoAuth\LumoAuth;
 use LumoAuth\Resource\AccessTokenCheck;
@@ -24,6 +26,7 @@ use LumoAuth\Symfony\Security\LumoAuthAccessTokenHandler;
 use LumoAuth\Symfony\Security\LumoAuthAuthenticationFailureHandler;
 use LumoAuth\Symfony\Security\LumoAuthEntryPoint;
 use LumoAuth\Symfony\Security\LumoAuthPermissionVoter;
+use LumoAuth\Symfony\Security\LumoAuthSubjectResolverInterface;
 use LumoAuth\Symfony\Security\LumoAuthUser;
 use LumoAuth\Symfony\Security\LumoAuthUserProvider;
 use LumoAuth\Tests\Support\ArrayCachePool;
@@ -39,6 +42,8 @@ use Symfony\Component\HttpKernel\Exception\ServiceUnavailableHttpException;
 use Symfony\Component\Security\Core\Authentication\Token\UsernamePasswordToken;
 use Symfony\Component\Security\Core\Authorization\Voter\VoterInterface;
 use Symfony\Component\Security\Core\Exception\BadCredentialsException;
+use Symfony\Component\Security\Core\Exception\UserNotFoundException;
+use Symfony\Component\Security\Core\User\InMemoryUser;
 
 /**
  * Bearer authentication in the framework packages: the core check, the Laravel middleware
@@ -602,6 +607,78 @@ final class BearerTokenHelpersTest extends TestCase
         self::assertSame(200, $this->dispatch($app, '/orders', 'POST', self::signed(['scope' => 'orders:read orders:write']))->getStatusCode());
     }
 
+    /** A group with `lumoauth.auth` and a route with its own scopes: one request, one proof. */
+    public function testLaravelChecksTheProofOfARequestOnceForNestedMiddleware(): void
+    {
+        $this->needLaravel();
+        $lumo = $this->lumo();
+        $this->keys();
+        $app = $this->laravel(lumo: $lumo);
+        $app->make('router')->middleware('lumoauth.auth')->group(static function ($router): void {
+            $router->post('/nested', static fn (Request $r): array => ['sub' => $r->user()->sub(), 'guard' => $r->user('lumoauth')->sub()])->middleware('lumoauth.auth:orders:write');
+        });
+        $dpop = DpopProofSigner::generate();
+        $send = function (string $token, ?string $proof = null, bool $guardFirst = false) use ($app, $dpop): Response {
+            $request = Request::create(self::API . '/nested', 'POST', server: ['HTTP_AUTHORIZATION' => 'DPoP ' . $token, 'HTTP_DPOP' => $proof ?? $dpop->createProof('POST', self::API . '/nested', $token)]);
+            $app->instance('request', $request);
+            $app->make('auth')->forgetGuards();
+            if ($guardFirst) {
+                self::assertSame(self::SUB, $app->make('auth')->guard('lumoauth')->user()?->sub());
+            }
+
+            return $app->make('router')->dispatch($request);
+        };
+        $cnf = ['cnf' => ['jkt' => $dpop->thumbprint()]];
+        $token = self::signed($cnf + ['scope' => 'orders:read orders:write']);
+        $response = $send($token);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->headers->get('WWW-Authenticate'));
+        self::assertSame(['sub' => self::SUB, 'guard' => self::SUB], json_decode((string) $response->getContent(), true));
+        self::assertSame(200, $send($token, guardFirst: true)->getStatusCode(), 'the guard and the middleware together');
+
+        // The scopes of the route still count, and another request cannot use the proof again.
+        self::assertSame(403, $send(self::signed($cnf))->getStatusCode());
+        $proof = $dpop->createProof('POST', self::API . '/nested', $token);
+        self::assertSame(200, $send($token, $proof)->getStatusCode());
+        self::assertSame(401, $send($token, $proof)->getStatusCode());
+    }
+
+    public function testLaravelChecksARequestAgainWhenItsCredentialChanged(): void
+    {
+        $this->needLaravel();
+        $lumo = $this->lumo();
+        $this->keys();
+        $check = $this->laravel(lumo: $lumo)->make(AccessTokenCheck::class);
+        $request = Request::create(self::URL, server: ['HTTP_AUTHORIZATION' => 'Bearer ' . self::signed()]);
+        self::assertSame(self::SUB, VerifiedRequest::claims($check, $request)->sub);
+        $request->headers->set('Authorization', 'Bearer ' . self::signed(['sub' => 'somebody-else']));
+        self::assertSame('somebody-else', VerifiedRequest::claims($check, $request)->sub);
+        $request->headers->set('Authorization', 'Bearer ' . self::signed(['aud' => 'https://other.example']));
+        $this->expectException(LumoAuthTokenError::class);
+        VerifiedRequest::claims($check, $request);
+    }
+
+    public function testLaravelGivesTheTokenUserToItsOwnGuardOnly(): void
+    {
+        $this->needLaravel();
+        $lumo = $this->lumo();
+        $this->keys();
+        $app = $this->laravel(lumo: $lumo);
+        $app->make('config')->set('auth.guards.admin', ['driver' => 'nobody']);
+        $app->make('auth')->viaRequest('nobody', static fn (): mixed => null);
+        $app->make('router')->get('/guards', static fn (Request $r): array => ['default' => $r->user()?->sub(), 'lumoauth' => $r->user('lumoauth')?->sub(), 'admin' => $r->user('admin')])->middleware('lumoauth.auth');
+        $response = $this->dispatch($app, '/guards', token: self::signed());
+        self::assertSame(['default' => self::SUB, 'lumoauth' => self::SUB, 'admin' => null], json_decode((string) $response->getContent(), true));
+    }
+
+    public function testLaravelReadsAnEmptyApiKeyAsNoKey(): void
+    {
+        $this->needLaravel();
+        $app = $this->laravel(['api_key' => '', 'client_id' => 'c', 'client_secret' => '', 'org_id' => 'acme'], null);
+        $app->forgetInstance(LumoAuth::class);
+        self::assertNull($app->make(LumoAuth::class)->http()->apiKey());
+        self::assertFalse($app->make(LumoAuth::class)->auth->__debugInfo()['hasClientSecret']);
+    }
+
     public function testLaravelWithoutAnAudience(): void
     {
         // An application that uses only the API client starts and serves its routes.
@@ -787,6 +864,8 @@ final class BearerTokenHelpersTest extends TestCase
         putenv('LUMOAUTH_AUDIENCE');
         $plain = $container(true, ['audience' => '']);
         self::assertInstanceOf(LumoAuth::class, $plain->get(LumoAuth::class));
+        // An empty key in .env means that no key is set.
+        self::assertNull($container(true, ['api_key' => ''])->get(LumoAuth::class)->http()->apiKey());
         // The handler says what to set when the firewall first needs it.
         $this->expectException(LumoAuthConfigError::class);
         $this->expectExceptionMessage('Set the audience to the Resource URI of this API');
@@ -850,6 +929,58 @@ final class BearerTokenHelpersTest extends TestCase
         self::assertSame(VoterInterface::ACCESS_DENIED, $voter->vote($token, null, ['documents.edit']));
         $this->fake->queue(500, ['error' => 'server_error']);
         self::assertSame(VoterInterface::ACCESS_DENIED, $voter->vote($token, null, ['documents.edit']));
+    }
+
+    public function testSymfonyVoterNeverSendsALocalUserNameToLumoAuth(): void
+    {
+        $local = new UsernamePasswordToken(new InMemoryUser('ada', null), 'main', ['ROLE_USER']);
+        $voter = new LumoAuthPermissionVoter($this->client());
+        self::assertSame(VoterInterface::ACCESS_DENIED, $voter->vote($local, null, ['documents.edit']));
+        // A user without a verified sub claim has no LumoAuth user ID either.
+        self::assertSame(VoterInterface::ACCESS_DENIED, $voter->vote(new UsernamePasswordToken(new LumoAuthUser('ada@acme.com', ['email' => 'ada@acme.com']), 'api', ['ROLE_USER']), null, ['documents.edit']));
+        self::assertSame([], $this->fake->requests);
+
+        // The application says which LumoAuth user a local user is.
+        $resolver = new class () implements LumoAuthSubjectResolverInterface {
+            public ?string $sub = null;
+
+            public function subjectOf(\Symfony\Component\Security\Core\User\UserInterface $user): ?string
+            {
+                return $user->getUserIdentifier() === 'ada' ? $this->sub : null;
+            }
+        };
+        $voter = new LumoAuthPermissionVoter($this->client(), subjectResolver: $resolver);
+        foreach ([null, '', ' '] as $none) {
+            $resolver->sub = $none;
+            self::assertSame(VoterInterface::ACCESS_DENIED, $voter->vote($local, null, ['documents.edit']));
+        }
+        self::assertSame([], $this->fake->requests);
+        $resolver->sub = self::SUB;
+        $this->fake->queue(200, ['allowed' => true]);
+        self::assertSame(VoterInterface::ACCESS_GRANTED, $voter->vote($local, null, ['documents.edit']));
+        self::assertSame(['type' => 'user', 'id' => self::SUB], $this->fake->lastJson()['subject']);
+    }
+
+    public function testSymfonyBundlePassesTheSubjectResolverToTheVoter(): void
+    {
+        $container = new \Symfony\Component\DependencyInjection\ContainerBuilder();
+        foreach (['kernel.environment' => 'test', 'kernel.debug' => false, 'kernel.build_dir' => sys_get_temp_dir(), 'kernel.project_dir' => sys_get_temp_dir()] as $name => $value) {
+            $container->setParameter($name, $value);
+        }
+        $extension = (new \LumoAuth\Symfony\LumoAuthBundle())->getContainerExtension();
+        $extension->load([['org_id' => 'acme']], $container);
+        self::assertNull($container->getDefinition(LumoAuthPermissionVoter::class)->getArgument('$subjectResolver'));
+        $extension->load([['org_id' => 'acme', 'subject_resolver' => 'app.subject']], $container);
+        self::assertSame('app.subject', (string) $container->getDefinition(LumoAuthPermissionVoter::class)->getArgument('$subjectResolver'));
+    }
+
+    public function testSymfonySessionUserEndsWithTheAccessToken(): void
+    {
+        $provider = new LumoAuthUserProvider();
+        $user = new LumoAuthUser(self::SUB, ['sub' => self::SUB, 'exp' => time() + 60]);
+        self::assertSame($user, $provider->refreshUser($user));
+        $this->expectException(UserNotFoundException::class);
+        $provider->refreshUser(new LumoAuthUser(self::SUB, ['sub' => self::SUB, 'exp' => time() - 1]));
     }
 
     public function testSymfonyEntryPointSendsTheChallenge(): void

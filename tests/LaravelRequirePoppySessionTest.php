@@ -201,7 +201,7 @@ final class LaravelRequirePoppySessionTest extends TestCase
 
         $poppy = $this->app(fakeClient: false)->make(LumoAuth::class)->poppy;
         self::assertSame(self::CLIENT_ID, (new \ReflectionProperty($poppy, 'clientId'))->getValue($poppy));
-        self::assertSame(self::CLIENT_SECRET, (new \ReflectionProperty($poppy, 'clientSecret'))->getValue($poppy));
+        self::assertSame(self::CLIENT_SECRET, (new \ReflectionProperty($poppy, 'clientSecret'))->getValue($poppy)->reveal());
     }
 
     public function testAVerifiedRequestReachesTheRouteWithTheResult(): void

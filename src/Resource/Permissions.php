@@ -131,7 +131,7 @@ final class Permissions
         if ($userId !== null && $agentId !== null) {
             throw new LumoAuthValidationError('Pass userId or agentId, not both.');
         }
-        if ($userId === '' || $agentId === '') {
+        if (($userId !== null && trim($userId) === '') || ($agentId !== null && trim($agentId) === '')) {
             throw new LumoAuthValidationError('The subject ID must not be empty.');
         }
         $body = [];

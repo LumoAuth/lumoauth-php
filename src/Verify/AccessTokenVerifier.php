@@ -107,7 +107,7 @@ final class AccessTokenVerifier
         return new self(
             $lumo->issuer(),
             $resource,
-            static fn (string $url): mixed => $http->request('GET', $url, auth: false),
+            static fn (string $url): mixed => $http->request('GET', $url, auth: false, maxBody: HttpClient::MAX_METADATA_BYTES),
             clockSkew: $clockSkew,
             requireDpop: $requireDpop,
             replayCache: $replayCache,
@@ -124,7 +124,7 @@ final class AccessTokenVerifier
      *
      * @throws LumoAuthTokenError
      */
-    public function verify(string $token, ?DpopRequest $dpop = null, ?float $now = null): AccessTokenClaims
+    public function verify(#[\SensitiveParameter] string $token, ?DpopRequest $dpop = null, ?float $now = null): AccessTokenClaims
     {
         $now ??= ($this->clock)();
         if ($token === '') {
@@ -208,6 +208,11 @@ final class AccessTokenVerifier
         if (($payload['token_use'] ?? null) === 'test') {
             throw new LumoAuthTokenError('Test tokens (token_use=test) are not accepted by resource servers.', 'TOKEN_TEST_TOKEN');
         }
+        $cnf = $payload['cnf'] ?? null;
+        if ($cnf !== null && (!is_array($cnf) || !is_string($cnf['jkt'] ?? null) || $cnf['jkt'] === '')) {
+            // Never a plain bearer token: the token is bound to something, such as a client certificate (x5t#S256).
+            throw new LumoAuthTokenError('The token is bound to a key (cnf) without a jkt, and this binding cannot be checked.', 'TOKEN_UNSUPPORTED_BINDING');
+        }
         $scope = $payload['scope'] ?? null;
         $scopes = is_string($scope) ? array_values(array_filter(explode(' ', $scope), static fn (string $s): bool => $s !== ''))
             : (is_array($scope) ? array_values(array_filter($scope, 'is_string')) : []);
@@ -227,14 +232,14 @@ final class AccessTokenVerifier
             iat: self::isNumber($iat) ? (int) $iat : null,
             clientId: is_string($payload['client_id'] ?? null) ? $payload['client_id'] : null,
             act: is_array($payload['act'] ?? null) ? $payload['act'] : null,
-            cnf: is_array($payload['cnf'] ?? null) ? $payload['cnf'] : null,
+            cnf: $cnf,
             tokenUse: is_string($payload['token_use'] ?? null) ? $payload['token_use'] : null,
             claims: $payload,
             header: $header,
         );
     }
 
-    private function checkDpop(AccessTokenClaims $claims, string $token, ?DpopRequest $dpop, float $now): void
+    private function checkDpop(AccessTokenClaims $claims, #[\SensitiveParameter] string $token, ?DpopRequest $dpop, float $now): void
     {
         if ($dpop !== null && strcasecmp($dpop->scheme, DpopProofSigner::SCHEME) !== 0) {
             throw new LumoAuthTokenError(sprintf('A DPoP-bound token must use the DPoP authorization scheme, not "%s".', $dpop->scheme), 'DPOP_WRONG_SCHEME', 'DPoP');
@@ -262,12 +267,13 @@ final class AccessTokenVerifier
         }
         try {
             $thumbprint = Jwk::thumbprint($jwk);
+            // The key comes from the caller: it is compared before anything is computed with it.
+            if (!hash_equals((string) $claims->dpopThumbprint(), $thumbprint)) {
+                throw $bad("The DPoP proof key does not match the token's cnf.jkt.", 'DPOP_KEY_MISMATCH');
+            }
             $valid = Jwk::verify($jwk, $alg, $proof['signingInput'], $proof['signature']);
         } catch (LumoAuthValidationError $e) {
             throw $bad('The DPoP proof key is not usable: ' . $e->getMessage());
-        }
-        if (!hash_equals((string) $claims->dpopThumbprint(), $thumbprint)) {
-            throw $bad("The DPoP proof key does not match the token's cnf.jkt.", 'DPOP_KEY_MISMATCH');
         }
         if (!$valid) {
             throw $bad('The DPoP proof signature is invalid.');
@@ -338,7 +344,7 @@ final class AccessTokenVerifier
         return static function (string $url) use (&$http): mixed {
             $http ??= new HttpClient('');
 
-            return $http->request('GET', $url, auth: false);
+            return $http->request('GET', $url, auth: false, maxBody: HttpClient::MAX_METADATA_BYTES);
         };
     }
 

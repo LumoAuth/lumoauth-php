@@ -8,6 +8,7 @@ use LumoAuth\Dpop\DpopProofSigner;
 use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
+use LumoAuth\Input;
 use LumoAuth\Routes;
 
 /**
@@ -41,7 +42,7 @@ final class Mcp
      *
      * @throws LumoAuthValidationError when $serverId is not an absolute http(s) URL without a fragment
      */
-    public function getToken(string $serverId, ?string $subjectToken = null): string
+    public function getToken(string $serverId, #[\SensitiveParameter] ?string $subjectToken = null): string
     {
         return (string) $this->exchange($serverId, $subjectToken)['access_token'];
     }
@@ -54,12 +55,12 @@ final class Mcp
      *
      * @return array<string, mixed>
      *
-     * @throws LumoAuthValidationError for a $serverId that is not an absolute URL, and for an answer without a token
+     * @throws LumoAuthValidationError for a $serverId that is not an absolute URL, for an empty $subjectToken, and for an answer without a token
      */
-    public function exchange(string $serverId, ?string $subjectToken = null, ?DpopProofSigner $dpop = null): array
+    public function exchange(string $serverId, #[\SensitiveParameter] ?string $subjectToken = null, ?DpopProofSigner $dpop = null): array
     {
         self::assertResourceUrl($serverId);
-        $token = $subjectToken ?: $this->http->currentToken();
+        $token = Input::given($subjectToken, 'subjectToken') ?? $this->http->currentToken();
         if ($token === null) {
             throw new LumoAuthConfigError('MCP token exchange needs a subject token — authenticate first or pass subjectToken explicitly.');
         }
@@ -96,7 +97,7 @@ final class Mcp
         if (!in_array($subjectType, ['user', 'agent'], true)) {
             throw new LumoAuthValidationError(sprintf("Invalid subject type '%s': it must be 'user' or 'agent'.", $subjectType));
         }
-        if ($subjectId === '') {
+        if (trim($subjectId) === '') {
             throw new LumoAuthValidationError('The subject ID must not be empty.');
         }
         self::assertServerAndTool($serverId, $tool);

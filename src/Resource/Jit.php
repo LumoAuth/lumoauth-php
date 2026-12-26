@@ -8,6 +8,7 @@ use LumoAuth\CallDigest;
 use LumoAuth\Error\LumoAuthApprovalDeniedError;
 use LumoAuth\Error\LumoAuthValidationError;
 use LumoAuth\Http\HttpClient;
+use LumoAuth\Input;
 use LumoAuth\Routes;
 
 /** Just-in-time permissions: task lifecycle, RFC 9396 permission requests, short-lived tokens. */
@@ -37,7 +38,7 @@ final class Jit
         if ($taskType) {
             $body['type'] = $taskType;
         }
-        if ($onBehalfOf) {
+        if (Input::given($onBehalfOf, 'onBehalfOf') !== null) {
             $body['on_behalf_of'] = $onBehalfOf;
         }
         if ($parentTaskId !== null && $parentTaskId !== '') {
@@ -144,7 +145,7 @@ final class Jit
      */
     public function redeem(#[\SensitiveParameter] ?string $token = null, ?string $grantId = null, ?string $callSha256 = null, string|int|float|null $amount = null, ?string $currency = null, ?array $call = null): JitRedemption
     {
-        if ($token === '') {
+        if ($token !== null && trim($token) === '') {
             throw new LumoAuthValidationError('The JIT token is empty.');
         }
         if ($token === null && ($grantId === null || $grantId === '')) {
@@ -180,7 +181,7 @@ final class Jit
             $headers['Authorization'] = 'Bearer ' . $token;
         }
         // An empty body is the JSON object {}, never the list [].
-        $response = $this->http->request($method, $path, headers: $headers, auth: $token === null, raw: true, rawBody: json_encode((object) $body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+        $response = $this->http->request($method, $path, headers: $headers, auth: $token === null, raw: true, rawBody: json_encode((object) $body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), maxBody: HttpClient::MAX_BODY_BYTES);
         $answer = $this->http->handle($response);
         if ($response->getStatusCode() !== 200 || !is_array($answer) || ($answer['redeemed'] ?? null) !== true) {
             throw new LumoAuthApprovalDeniedError('LumoAuth did not confirm the redemption of the grant. Do not run the action.');
